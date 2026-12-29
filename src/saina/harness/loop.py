@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import inspect
 import json
 from pathlib import Path
 import time
@@ -23,6 +24,12 @@ from .types import ModelAdapter, Receipt, RunResult, WorkerAdapter
 from .workers import LocalSnapshotManager
 
 
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
 class Loop:
     """Thin in-process DAG scheduler looping Stateless Planner -> Parallel/Sequential Workers -> Receipt Pool."""
 
@@ -33,22 +40,28 @@ class Loop:
         model: ModelAdapter,
         worker: WorkerAdapter,
         workspace: Path | str,
-        snapshots: LocalSnapshotManager | None = None,
+        snapshots: Any | None = None,
         reasoning_effort: str = "low",
         max_turns: int | None = None,
+        max_parallel: int | None = None,
         max_consecutive_planner_errors: int = 2,
     ) -> None:
         self.store = store
         self.model = model
         self.worker = worker
-        self.workspace = Path(workspace).expanduser().resolve()
-        self.snapshots = snapshots or LocalSnapshotManager(
-            self.workspace,
-            self.store.dir / "snapshots",
-            exclude_paths=[self.store.dir],
-        )
+        if snapshots is None:
+            self.workspace = Path(workspace).expanduser().resolve()
+            self.snapshots: Any = LocalSnapshotManager(
+                self.workspace,
+                self.store.dir / "snapshots",
+                exclude_paths=[self.store.dir],
+            )
+        else:
+            self.workspace = Path(str(workspace))
+            self.snapshots = snapshots
         self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
+        self.max_parallel = max_parallel
         self.max_consecutive_planner_errors = max(1, int(max_consecutive_planner_errors))
 
     async def run(self) -> RunResult:
@@ -57,7 +70,7 @@ class Loop:
         packets_dir.mkdir(parents=True, exist_ok=True)
 
         known_baseline_files = sorted(self.store.workspace_files.keys())
-        self.snapshots.snapshot("snap_001")
+        await _maybe_await(self.snapshots.snapshot("snap_001"))
         active_snap = "snap_001"
         snap_seq = 1
 
@@ -117,11 +130,11 @@ class Loop:
                 rollbacks += 1
                 target_snap = pr.get("rollback_snapshot_id") or "snap_001"
                 if target_snap in self.snapshots.manifests:
-                    self.snapshots.rollback(target_snap)
+                    await _maybe_await(self.snapshots.rollback(target_snap))
                     active_snap = target_snap
 
             # 2. Fetch runnable Action DAG frontier
-            frontier = self.store.get_frontier()
+            frontier = self.store.get_frontier(max_parallel=self.max_parallel)
             actions = frontier.get("actions") or []
             mode = frontier.get("mode") or "empty"
             if not actions:
@@ -198,7 +211,7 @@ class Loop:
             # 4. Snapshot check, read-only enforcement, diff capture, and pool receipts into GraphStore
             snap_seq += 1
             post_snap = f"snap_{snap_seq:03d}"
-            self.snapshots.snapshot(post_snap)
+            await _maybe_await(self.snapshots.snapshot(post_snap))
             batch_diff = self.snapshots.diff(active_snap, post_snap)
             base_diff = self.snapshots.diff("snap_001", post_snap)
             batch_mutated = batch_diff.mutated
@@ -206,11 +219,13 @@ class Loop:
             all_read_safe = all(a["tool_scope"] in ("read_only", "blind_verify") for a in actions)
             code_diff = ""
             if all_read_safe and batch_mutated:
-                self.snapshots.rollback(active_snap)
+                await _maybe_await(self.snapshots.rollback(active_snap))
                 batch_mutated = False
             elif not all_read_safe:
                 active_snap = post_snap
-                code_diff = self.snapshots.code_diff("snap_001", base_diff.modified + base_diff.added)
+                code_diff = await _maybe_await(
+                    self.snapshots.code_diff("snap_001", base_diff.modified + base_diff.added)
+                )
 
             for rec in receipts:
                 is_writer = rec.tool_scope == "read_write"

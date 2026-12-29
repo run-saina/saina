@@ -10,6 +10,7 @@ Public API:
   - `serve_store` (optional thin HTTP wrapper for multi-process/cross-language workers)
 """
 
+from .dataset import export_dataset, extract_run_examples
 from .http import serve_store
 from .loop import Harness, Loop
 from .models import OpenAICompatibleModel, extract_json_object
@@ -57,7 +58,9 @@ __all__ = [
     "compact_tool_index",
     "compile_worker_packet",
     "discover_sessions",
+    "export_dataset",
     "export_html",
+    "extract_run_examples",
     "extract_json_object",
     "format_planner_input",
     "format_workspace_tree",

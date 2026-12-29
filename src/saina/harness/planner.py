@@ -239,6 +239,29 @@ async def run_planner_turn(
         }
 
     patch_result = store.apply_patch(resp.patch)
+    turn_num = int(patch_result.get("turn") or store.turn)
+    try:
+        (store.dir / "phase_snapshots" / f"turn_{turn_num:02d}_planner.json").write_text(
+            json.dumps(
+                {
+                    "turn": turn_num,
+                    "system_prompt": GRAPH_PLANNER_SYSTEM,
+                    "user_prompt": user_prompt,
+                    "patch": resp.patch,
+                    "patch_result": patch_result,
+                    "cost_usd": resp.cost_usd,
+                    "input_tokens": resp.input_tokens,
+                    "output_tokens": resp.output_tokens,
+                    "elapsed_s": resp.elapsed_s,
+                    "fallback_effort_used": resp.fallback_effort_used,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
     return {
         "ok": True,
         "error": None,

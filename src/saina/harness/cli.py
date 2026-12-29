@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 
+from .dataset import export_dataset
 from .loop import Harness
 from .models import OpenAICompatibleModel
 from .scanner import format_workspace_tree, scan_workspace
@@ -29,6 +30,12 @@ def main(argv: list[str] | None = None) -> int:
     p_exp = sub.add_parser("export", help="Export a single-file self-contained offline HTML trace")
     p_exp.add_argument("session_dir", help="Path to a harness run directory containing state.json")
     p_exp.add_argument("-o", "--output", default="trace.html", help="Output HTML file path (default: trace.html)")
+
+    p_ds = sub.add_parser("dataset", help="Export 4-role ChatML SFT dataset JSONL from completed runs")
+    p_ds.add_argument("roots", nargs="+", help="Run directories to scan")
+    p_ds.add_argument("-o", "--output", default="saina_harness_sft.jsonl", help="Output JSONL path")
+    p_ds.add_argument("--include-failed", action="store_true", help="Include non-passing runs (default: passing only)")
+    p_ds.add_argument("--allow-unverified", action="store_true", help="Include runs whose goal_status != verified")
 
     p_steer = sub.add_parser("steer", help="Queue a live steering command into <session_dir>/steer.jsonl")
     p_steer.add_argument("session_dir", help="Path to a harness run directory")
@@ -63,6 +70,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "export":
         out = export_html(args.session_dir, args.output)
         print(f"Exported offline trace to {out}")
+        return 0
+
+    if args.subcommand == "dataset":
+        stats = export_dataset(
+            args.roots,
+            args.output,
+            only_passing=not args.include_failed,
+            require_verified=not args.allow_unverified,
+        )
+        print(json.dumps(stats, indent=2))
         return 0
 
     if args.subcommand == "steer":

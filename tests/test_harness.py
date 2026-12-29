@@ -418,10 +418,15 @@ def test_harness_end_to_end_export_http_and_cli(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
 
-    # CLI commands (`saina harness scan`, `export`, `steer`)
+    # CLI commands (`saina harness scan`, `export`, `steer`, `dataset`)
     assert saina_cli_main(["harness", "scan", str(ws), "--json"]) == 0
     assert saina_cli_main(["harness", "export", str(state_dir), "-o", str(tmp_path / "cli_trace.html")]) == 0
     assert (tmp_path / "cli_trace.html").is_file()
+    assert saina_cli_main(["harness", "dataset", str(tmp_path / "runs"), "-o", str(tmp_path / "sft.jsonl")]) == 0
+    sft_rows = [json.loads(ln) for ln in (tmp_path / "sft.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    roles = {r["role"] for r in sft_rows}
+    assert roles == {"planner", "read_only", "read_write", "blind_verify"}
+    assert sum(1 for r in sft_rows if r["role"] == "planner") == 4
     assert saina_cli_main(["harness", "steer", str(state_dir), "--add-condition", "CLI steer test"]) == 0
     assert (state_dir / "steer.jsonl").is_file()
 
