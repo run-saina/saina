@@ -41,9 +41,10 @@ class Loop:
         worker: WorkerAdapter,
         workspace: Path | str,
         snapshots: Any | None = None,
-        reasoning_effort: str = "low",
+        reasoning_effort: str = "high",
         max_turns: int | None = None,
         max_parallel: int | None = None,
+        thinking_by_scope: dict[str, str] | None = None,
         max_consecutive_planner_errors: int = 2,
     ) -> None:
         self.store = store
@@ -62,6 +63,7 @@ class Loop:
         self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
         self.max_parallel = max_parallel
+        self.thinking_by_scope = dict(thinking_by_scope) if thinking_by_scope is not None else None
         self.max_consecutive_planner_errors = max(1, int(max_consecutive_planner_errors))
 
     async def run(self) -> RunResult:
@@ -137,6 +139,11 @@ class Loop:
             frontier = self.store.get_frontier(max_parallel=self.max_parallel)
             actions = frontier.get("actions") or []
             mode = frontier.get("mode") or "empty"
+            if self.thinking_by_scope:
+                for act in actions:
+                    override_t = self.thinking_by_scope.get(str(act.get("tool_scope") or ""))
+                    if override_t:
+                        act["thinking"] = override_t
             if not actions:
                 prev_inv_errors = (prev_inv_errors or []) + [
                     "No open runnable actions in DAG frontier; add concrete actions or verify and finish."
@@ -328,8 +335,10 @@ class Harness:
         worker: WorkerAdapter,
         workspace: Path | str = ".",
         state_dir: Path | str | None = None,
-        reasoning_effort: str = "low",
+        reasoning_effort: str = "high",
         max_turns: int | None = None,
+        max_parallel: int | None = None,
+        thinking_by_scope: dict[str, str] | None = None,
     ) -> None:
         self.model = model
         self.worker = worker
@@ -337,6 +346,8 @@ class Harness:
         self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
         self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
+        self.max_parallel = max_parallel
+        self.thinking_by_scope = dict(thinking_by_scope) if thinking_by_scope is not None else None
 
     def _resolve_state_dir(self) -> Path:
         if self.state_dir is not None:
@@ -364,6 +375,8 @@ class Harness:
             workspace=self.workspace,
             reasoning_effort=self.reasoning_effort,
             max_turns=self.max_turns,
+            max_parallel=self.max_parallel,
+            thinking_by_scope=self.thinking_by_scope,
         )
         return await loop.run()
 

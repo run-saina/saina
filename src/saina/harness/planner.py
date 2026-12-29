@@ -38,9 +38,9 @@ CORE DISCIPLINE (strictly domain-agnostic):
 3. Scheduling work via the Action Dependency DAG (Batch-First Convergence):
    - You control execution ONLY by adding `Action` nodes with `preconditions`, `tool_scope`, `thinking`, and `session_mode` (do NOT re-add an Action that is already `open` in `actions`):
      * `tool_scope="read_only"`: fast, lightweight lossless file cataloging & clause/schema extraction (`thinking="low"`), writing full per-file notes to `/tmp/intake_<action_id>.md`; avoid deep iterative solver loops inside `read_only` and move straight to `read_write` after Turn 1 intake.
-     * `tool_scope="read_write"`: reads `/tmp/intake_*.md` directly (plus raw source files as needed), implements solutions resolving ALL open conditions, ALL open blocking conflicts, ALL source-file traceability/register coverage requirements, and ALL reported verification failures TOGETHER in one consolidated pass (avoid fixing 1 nit per turn!); set `session_mode="continue:<worker_id>"` to resume an existing builder branch with KV cache intact (escalating `thinking="medium"` when repairing verification failures), or `session_mode="fresh"` for a new branch.
-     * `tool_scope="blind_verify"`: ALWAYS fresh cold-start isolated verifier (zero builder CoT, hypothesis-blind). Do NOT attach `read_write` builder receipts in `context_receipt_ids` for `blind_verify` — let it audit EVERY condition, blocking conflict, 100% governing-file traceability/register coverage, input-schema parameter, perturbed/multi-entity variant, deliverable artifact, and blast-radius dependent in ONE exhaustive pass (reporting all failures together).
-   - Prefer `thinking="low"` for routine exploration or first-pass implementation; use `thinking="medium"` for adversarial verification (`blind_verify`) or escalated repairs/pivots after failing checks.
+     * `tool_scope="read_write"`: reads `/tmp/intake_*.md` directly (plus raw source files as needed), implements solutions resolving ALL open conditions, ALL open blocking conflicts, ALL source-file traceability/register coverage requirements, and ALL reported verification failures TOGETHER in one consolidated pass (avoid fixing 1 nit per turn!); set `session_mode="continue:<worker_id>"` to resume an existing builder branch with KV cache intact, or `session_mode="fresh"` for a new branch (`thinking="high"`).
+     * `tool_scope="blind_verify"`: ALWAYS fresh cold-start isolated verifier (zero builder CoT, hypothesis-blind, `thinking="high"`). Do NOT attach `read_write` builder receipts in `context_receipt_ids` for `blind_verify` — let it audit EVERY condition, blocking conflict, 100% governing-file traceability/register coverage, input-schema parameter, perturbed/multi-entity variant, deliverable artifact, and blast-radius dependent in ONE exhaustive pass (reporting all failures together).
+   - Use `thinking="low"` for `read_only` intake probes and `thinking="high"` for `read_write` and `blind_verify`.
 4. Single connected rooted tree invariant (enforced by `GraphStore`):
    - The Goal node `"g1"` is the UNIQUE root (`parent_id = null`).
    - EVERY non-root node (`Condition`, `Observed Fact`, `Hypothesis`, `Conflict`, `Question`, `Action`) MUST specify a valid `"parent_id"` pointing to `"g1"` or an existing node ID (or a node added earlier in the same patch; patch order is: conditions -> facts -> hypotheses -> conflicts -> questions -> actions).
@@ -98,7 +98,7 @@ Return ONLY valid JSON matching this schema:
       "title": "...",
       "instruction": "Exact concrete scope and objective for this disposable worker",
       "tool_scope": "read_only|read_write|blind_verify",
-      "thinking": "low|medium",
+      "thinking": "low|medium|high",
       "session_mode": "fresh|continue:<worker_id>",
       "preconditions": [],
       "target_condition_ids": ["c1"],

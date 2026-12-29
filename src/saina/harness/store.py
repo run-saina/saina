@@ -913,9 +913,10 @@ class GraphStore:
                 scope = str(a.get("tool_scope") or "read_only")
                 if scope not in ("read_only", "read_write", "blind_verify"):
                     scope = "read_only"
-                thinking = str(a.get("thinking") or "low")
-                if thinking not in ("low", "medium"):
-                    thinking = "low"
+                default_thinking = "low" if scope == "read_only" else "high"
+                thinking = str(a.get("thinking") or default_thinking).strip().lower()
+                if thinking not in ("low", "medium", "high"):
+                    thinking = default_thinking
                 smode = str(a.get("session_mode") or "fresh")
                 if scope == "blind_verify":
                     smode = "fresh"
