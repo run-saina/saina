@@ -13,7 +13,7 @@ Public API:
 from .dataset import export_dataset, extract_run_examples
 from .http import serve_store
 from .loop import Harness, Loop
-from .models import OpenAICompatibleModel, extract_json_object
+from .models import GeminiNativeModel, OpenAICompatibleModel, extract_json_object
 from .packets import compile_worker_packet
 from .planner import GRAPH_PLANNER_SYSTEM, compact_tool_index, format_planner_input, run_planner_turn
 from .scanner import format_workspace_tree, scan_workspace
@@ -41,6 +41,7 @@ __all__ = [
     "ConflictNode",
     "FactNode",
     "GRAPH_PLANNER_SYSTEM",
+    "GeminiNativeModel",
     "GraphStore",
     "Harness",
     "LocalSnapshotManager",

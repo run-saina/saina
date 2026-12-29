@@ -524,3 +524,123 @@ def test_openai_model_exponential_backoff_and_402_recovery(monkeypatch) -> None:
     assert resp_401.ok is False
     assert "401" in (resp_401.error or "")
     assert sleeps == []
+
+
+def test_planner_prefix_immutability_and_gemini_native_cache_tokens(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+    from saina.harness import GeminiNativeModel, OpenAICompatibleModel, format_planner_input
+
+    ws = _make_sample_workspace(tmp_path)
+    wg = scan_workspace(ws)
+    store = GraphStore(
+        tmp_path / "cache_state",
+        "Exact task specification text.",
+        workspace_tree="pkg/core.py\npkg/api.py",
+        workspace_graph=wg,
+    )
+    p1 = format_planner_input(store.get_state_payload(), extra_header="TIME LEFT: 350m")
+    store.apply_patch({"add_conditions": [{"id": "c1", "text": "cond 1", "parent_id": "g1"}], "outcome": "run_frontier"})
+    store.add_receipt(Receipt(action_id="a1", worker_id="w1", tool_scope="read_only", tool_calls=1, summary="done"))
+    p2 = format_planner_input(store.get_state_payload(), extra_header="TIME LEFT: 312m")
+
+    # Immutable prefix (TASK SPECIFICATION + INITIAL WORKSPACE TREE) must be byte-identical across turns
+    marker = "\n\nCURRENT GRAPH TURN:"
+    assert marker in p1 and marker in p2
+    prefix1 = p1.split(marker, 1)[0]
+    prefix2 = p2.split(marker, 1)[0]
+    assert prefix1 == prefix2
+    assert "Exact task specification text." in prefix1
+    assert "pkg/core.py" in prefix1
+
+    # GeminiNativeModel: native /v1beta endpoint, thinkingLevel (no thinkingBudget), cachedContentTokenCount + backoff
+    sleeps: list[float] = []
+    seen_reqs: list[tuple[str, dict]] = []
+    calls = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_gemini_urlopen(req, timeout=0):
+        calls["n"] += 1
+        body = json.loads(req.data.decode("utf-8"))
+        seen_reqs.append((req.full_url, body))
+        if calls["n"] == 1:
+            hdrs = Message()
+            hdrs["Retry-After"] = "7"
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, io.BytesIO(b"quota"))
+        resp_obj = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "parts": [
+                            {"text": "hidden thoughts", "thought": True},
+                            {"text": '{"outcome": "run_frontier"}'},
+                        ]
+                    },
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 12000,
+                "cachedContentTokenCount": 11400,
+                "candidatesTokenCount": 120,
+                "thoughtsTokenCount": 300,
+            },
+        }
+        return _FakeResp(json.dumps(resp_obj).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_gemini_urlopen)
+    gmodel = GeminiNativeModel(
+        "google-cloud/gemini-4-hydrogen",
+        api_key="g-key",
+        base_url="http://localhost:4000",
+        jitter=False,
+        sleep_fn=sleeps.append,
+    )
+    gresp = asyncio.run(gmodel.complete_json(system_prompt="sys", user_prompt="usr", reasoning_effort="xhigh"))
+    assert gresp.ok is True
+    assert gresp.patch == {"outcome": "run_frontier"}
+    assert gresp.input_tokens == 12000
+    assert gresp.cache_tokens == 11400
+    assert gresp.output_tokens == 420
+    assert sleeps == [10.0]
+    url, payload = seen_reqs[-1]
+    assert url == "http://localhost:4000/v1beta/models/gemini-4-hydrogen:generateContent"
+    tc = payload["generationConfig"]["thinkingConfig"]
+    assert tc == {"thinkingLevel": "XHIGH"}
+    assert "thinkingBudget" not in tc
+
+    # OpenAICompatibleModel: extracts cached_tokens and attaches ephemeral cache_control for Claude
+    seen_oai: list[dict] = []
+
+    def fake_oai_urlopen(req, timeout=0):
+        seen_oai.append(json.loads(req.data.decode("utf-8")))
+        resp_obj = {
+            "choices": [{"message": {"content": '{"outcome": "finish"}'}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 5000,
+                "completion_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 4500},
+            },
+        }
+        return _FakeResp(json.dumps(resp_obj).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_oai_urlopen)
+    omodel = OpenAICompatibleModel("anthropic/claude-opus-5-5", api_key="k", jitter=False)
+    oresp = asyncio.run(omodel.complete_json(system_prompt="static sys", user_prompt="usr"))
+    assert oresp.ok is True
+    assert oresp.cache_tokens == 4500
+    assert seen_oai[0]["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}

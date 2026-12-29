@@ -104,6 +104,7 @@ class Loop:
                     "ok": pt["ok"],
                     "cost_usd": pt["cost_usd"],
                     "input_tokens": pt["input_tokens"],
+                    "cache_tokens": pt.get("cache_tokens", 0),
                     "output_tokens": pt["output_tokens"],
                     "elapsed_s": pt["elapsed_s"],
                     "fallback_effort_used": pt.get("fallback_effort_used"),
@@ -262,6 +263,9 @@ class Loop:
         tot_in = sum(int(w.get("input_tokens") or 0) for w in worker_logs)
         tot_cache = sum(int(w.get("cache_tokens") or 0) for w in worker_logs)
         kv_pct = round(100.0 * tot_cache / tot_in, 1) if tot_in > 0 else 0.0
+        p_in = sum(int(c.get("input_tokens") or 0) for c in planner_calls)
+        p_cache = sum(int(c.get("cache_tokens") or 0) for c in planner_calls)
+        planner_kv_pct = round(100.0 * p_cache / p_in, 1) if p_in > 0 else 0.0
 
         conn = fg.get("connectivity") or {}
         confs = list((fg.get("conflicts") or {}).values())
@@ -298,6 +302,7 @@ class Loop:
             "planner_cost_usd": round(planner_cost, 6),
             "worker_cost_usd": round(worker_cost, 6),
             "total_cost_usd": round(planner_cost + worker_cost, 6),
+            "planner_kv_cache_pct": planner_kv_pct,
             "worker_kv_cache_pct": kv_pct,
             "elapsed_s": elapsed_s,
             "mechanism_fidelity": fidelity,

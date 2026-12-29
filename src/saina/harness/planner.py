@@ -131,7 +131,13 @@ def format_planner_input(
     extra_header: str = "",
     compact_pending: bool = False,
 ) -> str:
-    """Build the stateless planner turn prompt from GraphStore state + pending receipts."""
+    """Build the stateless planner turn prompt with an immutable cache-friendly prefix.
+
+    Static blocks (`TASK SPECIFICATION` and `INITIAL WORKSPACE TREE`) are placed FIRST so
+    `(system_prompt + static prefix)` stays byte-identical across every turn, enabling
+    implicit/explicit KV-cache prefix hits on every provider. Dynamic per-turn state
+    (`CURRENT GRAPH TURN`, `extra_header`, live graph JSON, and pending receipts) follows.
+    """
     graph = state_payload["graph"]
     pending = state_payload.get("pending_receipts") or []
 
@@ -143,11 +149,11 @@ def format_planner_input(
         hdr = f"{hdr} | {extra_header}"
 
     parts = [
-        hdr,
-        "",
         f"TASK SPECIFICATION:\n{graph['goal_statement']}",
         "",
         f"INITIAL WORKSPACE TREE:\n{graph.get('workspace_tree') or '(unavailable)'}",
+        "",
+        hdr,
         "",
         "CURRENT WORKGRAPH STATE (JSON):",
         json.dumps(
@@ -234,6 +240,7 @@ async def run_planner_turn(
             "patch_result": None,
             "cost_usd": resp.cost_usd,
             "input_tokens": resp.input_tokens,
+            "cache_tokens": resp.cache_tokens,
             "output_tokens": resp.output_tokens,
             "elapsed_s": resp.elapsed_s,
         }
@@ -251,6 +258,7 @@ async def run_planner_turn(
                     "patch_result": patch_result,
                     "cost_usd": resp.cost_usd,
                     "input_tokens": resp.input_tokens,
+                    "cache_tokens": resp.cache_tokens,
                     "output_tokens": resp.output_tokens,
                     "elapsed_s": resp.elapsed_s,
                     "fallback_effort_used": resp.fallback_effort_used,
@@ -270,6 +278,7 @@ async def run_planner_turn(
         "patch_result": patch_result,
         "cost_usd": resp.cost_usd,
         "input_tokens": resp.input_tokens,
+        "cache_tokens": resp.cache_tokens,
         "output_tokens": resp.output_tokens,
         "elapsed_s": resp.elapsed_s,
     }

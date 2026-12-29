@@ -288,7 +288,11 @@ def parse_pi_session_jsonl(session_dir: Path, prev_line_counts: dict[str, int]) 
 
 
 class PiWorker:
-    """Built-in `WorkerAdapter` spawning local `pi --print --mode json` workers via stdin (zero ARG_MAX, zero turn caps)."""
+    """Built-in `WorkerAdapter` spawning local `pi --print --mode json` workers via stdin (zero ARG_MAX, zero turn caps).
+
+    When `system_prompt` is provided, it is kept strictly immutable across fresh and `--continue`
+    invocations so resumed worker sessions never invalidate their KV-cache prefix.
+    """
 
     def __init__(
         self,
@@ -297,6 +301,7 @@ class PiWorker:
         provider: str | None = None,
         sessions_root: Path | str | None = None,
         pi_bin: str = "pi",
+        system_prompt: str | None = None,
         extra_args: list[str] | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
@@ -306,6 +311,7 @@ class PiWorker:
         self.model = model
         self.sessions_root = Path(sessions_root).expanduser().resolve() if sessions_root else None
         self.pi_bin = pi_bin
+        self.system_prompt = system_prompt
         self.extra_args = list(extra_args or [])
         self.env = dict(env or {})
         self._line_counts: dict[str, dict[str, int]] = {}
@@ -341,6 +347,8 @@ class PiWorker:
         if self.model:
             cmd.extend(["--model", self.model])
         cmd.extend(["--thinking", thinking])
+        if self.system_prompt:
+            cmd.extend(["--append-system-prompt", self.system_prompt])
         cmd.extend(self.extra_args)
 
         proc_env = {**os.environ, **self.env}

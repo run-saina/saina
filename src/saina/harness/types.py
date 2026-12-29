@@ -134,6 +134,7 @@ class ModelResponse:
     fallback_effort_used: str | None = None
     cost_usd: float = 0.0
     input_tokens: int = 0
+    cache_tokens: int = 0
     output_tokens: int = 0
     elapsed_s: float = 0.0
 
