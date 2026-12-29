@@ -424,3 +424,98 @@ def test_harness_end_to_end_export_http_and_cli(tmp_path: Path) -> None:
     assert (tmp_path / "cli_trace.html").is_file()
     assert saina_cli_main(["harness", "steer", str(state_dir), "--add-condition", "CLI steer test"]) == 0
     assert (state_dir / "steer.jsonl").is_file()
+
+
+def test_openai_model_exponential_backoff_and_402_recovery(monkeypatch) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+    from saina.harness.models import OpenAICompatibleModel
+
+    sleeps: list[float] = []
+    seen_max_tokens: list[int | None] = []
+    calls = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_urlopen(req, timeout=0):
+        calls["n"] += 1
+        payload = json.loads(req.data.decode("utf-8"))
+        seen_max_tokens.append(payload.get("max_tokens"))
+        if calls["n"] == 1:
+            hdrs = Message()
+            raise urllib.error.HTTPError(
+                req.full_url,
+                402,
+                "Payment Required",
+                hdrs,
+                io.BytesIO(b'{"message":"in_flight_budget_exhausted: Retry after in-flight requests settle"}'),
+            )
+        if calls["n"] == 2:
+            hdrs = Message()
+            hdrs["Retry-After"] = "25"
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs,
+                io.BytesIO(b"rate limited"),
+            )
+        if calls["n"] == 3:
+            hdrs = Message()
+            raise urllib.error.HTTPError(
+                req.full_url,
+                503,
+                "Service Unavailable",
+                hdrs,
+                io.BytesIO(b"upstream busy"),
+            )
+        body = json.dumps(
+            {
+                "choices": [{"message": {"content": '{"outcome": "finish"}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.0001},
+            }
+        ).encode("utf-8")
+        return _FakeResp(body)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    model = OpenAICompatibleModel(
+        "deepseek/deepseek-v4.1-flash-1017",
+        api_key="test-key",
+        max_tokens=65536,
+        max_attempts=5,
+        base_backoff_s=2.0,
+        max_backoff_s=60.0,
+        jitter=False,
+        sleep_fn=sleeps.append,
+    )
+    resp = asyncio.run(model.complete_json(system_prompt="sys", user_prompt="usr"))
+    assert resp.ok is True
+    assert resp.patch == {"outcome": "finish"}
+    # Attempt 1: 402 transient -> floor 10s * 2^0 = 10s; Attempt 2: 429 w/ Retry-After=25 -> 25s; Attempt 3: 503 -> 2 * 2^2 = 8s
+    assert sleeps == [10.0, 25.0, 8.0]
+    assert seen_max_tokens == [65536, 16384, 16384, 16384]
+
+    # Non-retryable 401 should fail immediately without sleeping
+    sleeps.clear()
+
+    def fake_401(req, timeout=0):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", Message(), io.BytesIO(b"bad key"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_401)
+    resp_401 = asyncio.run(model.complete_json(system_prompt="sys", user_prompt="usr"))
+    assert resp_401.ok is False
+    assert "401" in (resp_401.error or "")
+    assert sleeps == []
