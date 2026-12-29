@@ -22,11 +22,15 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv[:1] == ['agent']:
         return run_agent(argv[1:])
+    if argv[:1] == ['harness']:
+        from .harness.cli import main as harness_main
+        return harness_main(argv[1:])
     parser = argparse.ArgumentParser(prog='saina', description='Run Saina on this device and verify model artifacts.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     commands = parser.add_subparsers(dest='command', required=True)
-    # Handled before parsing (see run_agent); listed here for help output only.
+    # Handled before parsing (see run_agent / harness.cli); listed here for help output only.
     commands.add_parser('agent', help=f'Run the Saina Agent home node (needs Node.js {AGENT_NODE_MAJOR}+)', add_help=False)
+    commands.add_parser('harness', help='Run, scan, steer, visualize, or export Saina Harness runs', add_help=False)
     doctor = commands.add_parser('doctor', help='Check local artifact integrity without loading a model')
     doctor.add_argument('model_key', nargs='?', help='Model key to verify; otherwise select a cached model')
     doctor.add_argument('--checkpoint', help='Local bundle directory; omit to verify the pinned default cache')

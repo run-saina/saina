@@ -1,0 +1,426 @@
+"""Comprehensive unit and end-to-end tests for `saina.harness`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import re
+import subprocess
+import urllib.request
+
+import pytest
+
+from saina.cli import main as saina_cli_main
+from saina.harness import (
+    ROOT_ID,
+    GraphStore,
+    Harness,
+    LocalSnapshotManager,
+    ModelResponse,
+    Receipt,
+    append_steer,
+    compile_worker_packet,
+    discover_sessions,
+    export_html,
+    scan_workspace,
+    serve_store,
+)
+
+
+def _make_sample_workspace(tmp_path: Path) -> Path:
+    ws = tmp_path / "repo"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "docs").mkdir(parents=True)
+    (ws / ".git").mkdir(parents=True)
+    (ws / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (ws / "docs" / "spec.md").write_text("See `pkg/core.py` and `pkg/api.py` for details.\n", encoding="utf-8")
+    (ws / "pkg" / "__init__.py").write_text("from .api import compute\n", encoding="utf-8")
+    (ws / "pkg" / "core.py").write_text(
+        "def helper(x):\n    return x + 1\n\ndef unused_public(y):\n    return y * 2\n",
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "api.py").write_text(
+        "from pkg.core import helper\n\ndef compute(x):\n    return helper(x)\n",
+        encoding="utf-8",
+    )
+    return ws
+
+
+def test_scan_workspace_builds_call_stack_and_links(tmp_path: Path) -> None:
+    ws = _make_sample_workspace(tmp_path)
+    wg = scan_workspace(ws)
+    assert wg["total_files"] == 4
+    assert ".git/config" not in wg["files"]
+    assert "pkg/core.py" in wg["files"]
+    assert "pkg/api.py" in wg["files"]
+
+    links = {(l["from"], l["to"], l["relation"]) for l in wg["file_links"]}
+    assert ("pkg/api.py", "pkg/core.py", "imports") in links
+    assert ("docs/spec.md", "pkg/core.py", "references") in links
+
+    calls = {(c["caller"], c["callee"]) for c in wg["call_edges"]}
+    assert ("pkg/api.py:compute", "pkg/core.py:helper") in calls
+    assert "pkg/core.py:unused_public" in wg["uncalled_public_symbols"]
+    assert "pkg/core.py:helper" not in wg["uncalled_public_symbols"]
+
+
+def test_graph_store_invariants_conflicts_and_steer(tmp_path: Path) -> None:
+    ws = _make_sample_workspace(tmp_path)
+    wg = scan_workspace(ws)
+    store = GraphStore(tmp_path / "state", "Fix compute(x)", workspace_graph=wg)
+
+    # Rooted tree invariant & ID collision safety
+    res = store.apply_patch(
+        {
+            "add_conditions": [{"id": "c1", "text": "compute(2) == 3", "parent_id": "nonexistent_parent"}],
+            "add_facts": [{"id": "c1", "statement": "colliding id must allocate fresh id", "parent_id": "c1"}],
+            "add_conflicts": [
+                {
+                    "id": "x1",
+                    "parent_id": "c1",
+                    "kind": "spec_violation",
+                    "spec_basis": "docs/spec.md",
+                    "statement": "Off-by-one bug",
+                    "pointers": ["pkg/core.py:1-2", "docs/spec.md:1"],
+                },
+                {
+                    "id": "x2",
+                    "parent_id": "c1",
+                    "kind": "advisory",
+                    "statement": "Style preference only",
+                },
+            ],
+            "outcome": "run_frontier",
+        }
+    )
+    assert res["ok"] is True
+    assert store.conditions["c1"].parent_id == ROOT_ID
+    assert "f1" in store.facts  # collision with c1 avoided
+    state = store.to_dict()
+    assert state["connectivity"]["orphan_nodes"] == 0
+    assert any(l["relation"] == "conflicts_with" for l in state["workspace_graph"]["file_links"])
+
+    # Cannot mark satisfied or finish without complete current-revision blind_verify receipt
+    w_rec = store.add_receipt(
+        Receipt(
+            action_id="a1",
+            worker_id="worker_01_a1",
+            tool_scope="read_write",
+            workspace_mutated=True,
+            modified_files=["pkg/core.py"],
+            code_diff="--- a/pkg/core.py\n+++ b/pkg/core.py\n@@ -1 +1 @@\n-x\n+x+1",
+            tool_calls=2,
+            summary="updated",
+        )
+    )
+    blocked = store.apply_patch(
+        {
+            "update_conditions": [{"id": "c1", "status": "satisfied", "evidence_receipt_ids": [w_rec["id"]]}],
+            "resolve_conflicts": [{"id": "x1", "resolution": "done", "evidence_receipt_ids": [w_rec["id"]]}],
+            "outcome": "finish",
+        }
+    )
+    assert blocked["effective_outcome"] == "blocked_finish"
+    assert len(blocked["invariant_errors"]) >= 2
+
+    # Blast radius detects pkg/api.py depends on modified pkg/core.py
+    assert "pkg/api.py" in store.to_dict()["workspace_graph"]["coverage"]["blast_radius_files"]
+
+    # Incomplete blind_verify is also rejected
+    inc_rec = store.add_receipt(
+        Receipt(
+            action_id="a2",
+            worker_id="worker_02_a2",
+            tool_scope="blind_verify",
+            complete=False,
+            stop_reason="stopped_mid_tool",
+            tool_calls=3,
+            summary="incomplete",
+        )
+    )
+    blocked2 = store.apply_patch(
+        {
+            "update_conditions": [{"id": "c1", "status": "satisfied", "evidence_receipt_ids": [inc_rec["id"]]}],
+            "outcome": "finish",
+        }
+    )
+    assert blocked2["effective_outcome"] == "blocked_finish"
+
+    # Complete blind_verify with tool_calls >= 1 allows resolution + finish (advisory x2 does NOT block!)
+    ok_rec = store.add_receipt(
+        Receipt(
+            action_id="a3",
+            worker_id="worker_03_a3",
+            tool_scope="blind_verify",
+            complete=True,
+            tool_calls=4,
+            summary="all checks passed",
+        )
+    )
+    done = store.apply_patch(
+        {
+            "update_conditions": [{"id": "c1", "status": "satisfied", "evidence_receipt_ids": [ok_rec["id"]]}],
+            "resolve_conflicts": [{"id": "x1", "resolution": "verified", "evidence_receipt_ids": [ok_rec["id"]]}],
+            "outcome": "finish",
+        }
+    )
+    assert done["effective_outcome"] == "verified"
+    assert store.goal_status == "verified"
+
+    # Steer inbox consumption
+    append_steer(tmp_path / "state", {"op": "add_condition", "text": "No global state"})
+    assert store.consume_steer_inbox() == 1
+    assert any(c.author == "human" and c.text == "No global state" for c in store.conditions.values())
+
+
+def test_workspace_graph_rollup_above_150_files(tmp_path: Path) -> None:
+    files = {f"dir_{i // 40}/f_{i}.py": {"status": "uninspected", "size_bytes": 10, "ext": ".py"} for i in range(170)}
+    file_links = [
+        {"from": f"dir_{i // 40}/f_{i}.py", "to": f"dir_{(i + 1) // 40}/f_{i + 1}.py", "relation": "imports", "source": "static_scan"}
+        for i in range(169)
+    ]
+    call_edges = [{"caller": f"dir_{i // 40}/f_{i}.py:fn", "callee": f"dir_{(i + 1) // 40}/f_{i + 1}.py:fn"} for i in range(169)]
+    wg = {"files": files, "file_links": file_links, "call_edges": call_edges, "uncalled_public_symbols": []}
+    store = GraphStore(tmp_path / "state", "Large repo", workspace_graph=wg)
+
+    view = store.to_dict()["workspace_graph"]
+    assert view["mode"] == "rollup"
+    assert view["files"] == {}
+    assert view["file_links"] == []
+    assert view["call_edges"] == []
+    assert view["total_file_links_count"] == 169
+    assert view["total_call_edges_count"] == 169
+
+    # Touching one file brings ONLY its incident links/calls into view
+    store.add_receipt(
+        Receipt(action_id="a1", worker_id="worker_01", tool_scope="read_only", inspected_files=["dir_0/f_0.py"], tool_calls=1)
+    )
+    view2 = store.to_dict()["workspace_graph"]
+    assert "dir_0/f_0.py" in view2["files"]
+    assert len(view2["file_links"]) == 1
+    assert len(view2["call_edges"]) == 1
+
+
+def test_packet_compiler_rules_and_zero_leakage_and_no_silo_naming(tmp_path: Path) -> None:
+    graph = {
+        "goal_statement": "Make foo work.",
+        "conditions": {"c1": {"id": "c1", "kind": "necessary", "status": "unknown", "parent_id": "g1", "text": "foo(1) == 2"}},
+        "facts": {
+            "f1": {"id": "f1", "type": "observed", "status": "active", "statement": "SECRET_FACT", "pointers": [], "receipt_ids": []},
+            "h1": {"id": "h1", "type": "predicted", "status": "active", "confidence": 0.8, "statement": "SECRET_HYP", "falsifier": "test"},
+        },
+        "conflicts": {},
+        "questions": {},
+        "health_signals": {"blast_radius_files": ["pkg/api.py"]},
+    }
+    bv = compile_worker_packet(
+        {"id": "a9", "title": "Verify", "instruction": "Verify all conditions", "tool_scope": "blind_verify"},
+        graph,
+        [],
+        workspace_path=tmp_path,
+        baseline_files=["pkg/core.py", "pkg/api.py"],
+        worker_added_files=["tests/test_tmp.py"],
+    )
+    assert "SECRET_HYP" not in bv
+    assert "SECRET_FACT" not in bv
+    assert "PERTURBATION, MULTI-ENTITY & INPUT-PARAMETER VARIANT TESTING" in bv
+    assert "ARTIFACT-LEVEL EXECUTABLE CHECKS" in bv
+    assert "pkg/api.py" in bv
+
+    ro = compile_worker_packet(
+        {"id": "a1", "title": "Inspect", "instruction": "Inspect files", "tool_scope": "read_only"},
+        graph,
+        [],
+    )
+    assert "INPUT-SCHEMA & PARAMETER COVERAGE" in ro
+
+    # Zero "silo" in Python SDK modules, and zero benchmark/task leakage across src/saina/harness/
+    harness_dir = Path(__file__).resolve().parents[1] / "src" / "saina" / "harness"
+    leakage_re = re.compile(
+        r"session[-_]window|gc\.py|mvcc|lsm|sourcemap|flight[-_]dispatch|diaphragm|conveyance|IfcBuilding|CRAH|harbor",
+        re.I,
+    )
+    for py_file in sorted(harness_dir.glob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        assert not re.search(r"\bsilo", text, re.I), f"Found forbidden 'silo' terminology in {py_file.name}"
+        assert not leakage_re.search(text), f"Found benchmark/task leakage in {py_file.name}"
+
+
+class _ScriptedModel:
+    def __init__(self, patches: list[dict]) -> None:
+        self._patches = list(patches)
+        self.calls = 0
+
+    async def complete_json(self, *, system_prompt: str, user_prompt: str, reasoning_effort: str = "low") -> ModelResponse:
+        patch = self._patches[self.calls]
+        self.calls += 1
+        return ModelResponse(ok=True, patch=patch, cost_usd=0.001, input_tokens=500, output_tokens=150, elapsed_s=0.01)
+
+
+class _ScriptedWorker:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def execute(
+        self,
+        *,
+        action: dict,
+        worker_id: str,
+        packet: str,
+        packet_path: Path,
+        workspace: Path,
+        use_continue: bool,
+        known_baseline_files: list[str],
+    ) -> Receipt:
+        self.calls.append({"action_id": action["id"], "worker_id": worker_id, "scope": action["tool_scope"], "continue": use_continue})
+        scope = action["tool_scope"]
+        if scope == "read_only":
+            if action["id"] == "a1":
+                # Deliberately try to mutate workspace during read_only to verify auto-rollback!
+                (workspace / "sneaky_temp.txt").write_text("should be rolled back", encoding="utf-8")
+            return Receipt(
+                action_id=action["id"],
+                worker_id=worker_id,
+                tool_scope="read_only",
+                tool_calls=2,
+                inspected_files=["pkg/core.py"] if action["id"] == "a1" else ["pkg/api.py"],
+                summary=f"Inspected in {action['id']}",
+                tool_receipts="[OK] cat pkg/core.py\nok",
+                cost_usd=0.002,
+                input_tokens=1000,
+                cache_tokens=800,
+                output_tokens=100,
+                kv_cache_pct=80.0,
+            )
+        if scope == "read_write":
+            (workspace / "pkg" / "core.py").write_text("def helper(x):\n    return x + 2\n", encoding="utf-8")
+            return Receipt(
+                action_id=action["id"],
+                worker_id=worker_id,
+                tool_scope="read_write",
+                tool_calls=3,
+                summary="Updated pkg/core.py",
+                tool_receipts="[OK] edit pkg/core.py\nok",
+                cost_usd=0.004,
+                input_tokens=2000,
+                cache_tokens=1800,
+                output_tokens=200,
+                kv_cache_pct=90.0,
+            )
+        return Receipt(
+            action_id=action["id"],
+            worker_id=worker_id,
+            tool_scope="blind_verify",
+            complete=True,
+            tool_calls=4,
+            summary="All conditions verified PASS",
+            tool_receipts="[OK] pytest\n1 passed",
+            cost_usd=0.003,
+            input_tokens=1500,
+            cache_tokens=1200,
+            output_tokens=150,
+            kv_cache_pct=80.0,
+        )
+
+
+def test_harness_end_to_end_export_http_and_cli(tmp_path: Path) -> None:
+    ws = _make_sample_workspace(tmp_path)
+    state_dir = tmp_path / "runs" / "run_01"
+
+    patches = [
+        # Turn 1: cold start with 2 parallel read_only probes
+        {
+            "rationale": "Extract condition and probe repo in parallel",
+            "add_conditions": [{"id": "c1", "text": "helper(x) returns x + 2", "parent_id": "g1"}],
+            "add_actions": [
+                {"id": "a1", "parent_id": "c1", "title": "Probe core", "instruction": "Read pkg/core.py", "tool_scope": "read_only"},
+                {"id": "a2", "parent_id": "c1", "title": "Probe api", "instruction": "Read pkg/api.py", "tool_scope": "read_only"},
+            ],
+            "outcome": "run_frontier",
+        },
+        # Turn 2: pool receipts, raise conflict, dispatch read_write
+        {
+            "rationale": "Found bug; schedule fix",
+            "add_facts": [{"id": "f1", "parent_id": "a1", "statement": "helper returns x + 1", "pointers": ["pkg/core.py:2"], "receipt_ids": ["r1"]}],
+            "add_conflicts": [
+                {
+                    "id": "x1",
+                    "parent_id": "c1",
+                    "kind": "spec_violation",
+                    "spec_basis": "Goal requires x + 2",
+                    "statement": "helper returns x + 1 instead of x + 2",
+                    "pointers": ["pkg/core.py:2"],
+                    "receipt_ids": ["r1"],
+                }
+            ],
+            "add_actions": [
+                {"id": "a3", "parent_id": "x1", "title": "Fix helper", "instruction": "Return x + 2", "tool_scope": "read_write"},
+            ],
+            "outcome": "run_frontier",
+        },
+        # Turn 3: dispatch blind_verify
+        {
+            "rationale": "Builder edited pkg/core.py; dispatch fresh blind_verify",
+            "add_actions": [
+                {"id": "a4", "parent_id": "c1", "title": "Blind verify", "instruction": "Verify helper(x) == x + 2", "tool_scope": "blind_verify", "thinking": "medium"},
+            ],
+            "outcome": "run_frontier",
+        },
+        # Turn 4: mark satisfied, resolve conflict, finish
+        {
+            "rationale": "Blind verify passed",
+            "update_conditions": [{"id": "c1", "status": "satisfied", "evidence_receipt_ids": ["r4"]}],
+            "resolve_conflicts": [{"id": "x1", "resolution": "Verified x + 2", "evidence_receipt_ids": ["r4"]}],
+            "outcome": "finish",
+        },
+    ]
+
+    model = _ScriptedModel(patches)
+    worker = _ScriptedWorker()
+    harness = Harness(model=model, worker=worker, workspace=ws, state_dir=state_dir)
+    result = asyncio.run(harness.run("Update helper(x) to return x + 2"))
+
+    assert result.goal_status == "verified"
+    assert result.turns == 4
+    assert result.write_revision == 1
+    assert result.connectivity["orphan_nodes"] == 0
+    assert result.mechanism_fidelity["parallel_frontiers_run"] == 1
+    assert result.mechanism_fidelity["blind_verify_workers_complete"] == 1
+    assert not (ws / "sneaky_temp.txt").exists()  # read_only auto-rollback enforced!
+    assert "return x + 2" in (ws / "pkg" / "core.py").read_text(encoding="utf-8")
+    assert (state_dir / "plan.md").is_file()
+    assert (state_dir / "harness_telemetry.json").is_file()
+
+    # Receipt r3 captured full unified diff
+    r3 = json.loads((state_dir / "receipts" / "r3.json").read_text(encoding="utf-8"))
+    assert "-    return x + 1" in r3["code_diff"]
+    assert "+    return x + 2" in r3["code_diff"]
+
+    # Visualizer discovery & single-file offline HTML export
+    sessions = discover_sessions([tmp_path / "runs"])
+    assert len(sessions) == 1
+    assert sessions[0]["goal_status"] == "verified"
+
+    trace_html = tmp_path / "trace.html"
+    export_html(state_dir, trace_html)
+    html_text = trace_html.read_text(encoding="utf-8")
+    assert "window.__SAINA_STATIC_DATA__" in html_text
+    assert "turn_04" in html_text
+
+    # Optional thin HTTP store wrapper
+    store = GraphStore(tmp_path / "http_state", "HTTP test")
+    srv, url = serve_store(store, port=0, background=True)
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # CLI commands (`saina harness scan`, `export`, `steer`)
+    assert saina_cli_main(["harness", "scan", str(ws), "--json"]) == 0
+    assert saina_cli_main(["harness", "export", str(state_dir), "-o", str(tmp_path / "cli_trace.html")]) == 0
+    assert (tmp_path / "cli_trace.html").is_file()
+    assert saina_cli_main(["harness", "steer", str(state_dir), "--add-condition", "CLI steer test"]) == 0
+    assert (state_dir / "steer.jsonl").is_file()
