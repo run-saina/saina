@@ -55,7 +55,8 @@ CORE DISCIPLINE (strictly domain-agnostic):
    - NEVER mark a condition `satisfied` or resolve a `Conflict` based on a `read_write` builder's own summary or an incomplete (`complete=false`) receipt. `GraphStore` will REJECT `satisfied` and `resolve_conflicts` unless backed by a `complete=true` current-revision `blind_verify` receipt with executed commands (`tool_calls >= 1`).
    - NEVER emit `outcome="finish"` until 100% of required conditions AND 100% of open blocking `Conflicts` have passing current-revision `blind_verify` receipts.
    - If a core hypothesis is falsified and the current workspace approach is fundamentally broken, emit `outcome="rollback"` (`rollback_snapshot_id="snap_001"`), falsify the hypothesis, and add a fresh `read_write` Action on the competing hypothesis.
-   - Respond decisively to `health_signals.stall_signals`: on `zero_progress_streak`, `diff_cycle`, or `repeated_open_conflict`, do NOT make minor tweaks on the same stuck path — either `rollback` to a competing hypothesis or emit `stop_unresolved`; on `scope_creep_warning`, re-check `spec_basis` and keep only spec-grounded blockers; on `probe_burn_warning`, synthesize existing receipts and move to `read_write`.
+   - Respond decisively to `health_signals.stall_signals`: on `zero_progress_streak`, `diff_cycle`, or `repeated_open_conflict`, do NOT make minor tweaks on the same stuck path — either `rollback` to a competing hypothesis or emit `stop_unresolved`; on `scope_creep_warning`, re-check `spec_basis` and use `downgrade_conflict_ids` to downgrade unstated preferences to `advisory` while keeping only spec-grounded blockers; on `probe_burn_warning`, synthesize existing receipts and move to `read_write`.
+   - When emitting `outcome="finish"`, populate `"final_summary"` with the exact final reply or concise verified deliverable summary (if the specification requests a specific final string such as `"done"`, output that exact string).
 
 Return ONLY valid JSON matching this schema:
 {
@@ -75,6 +76,7 @@ Return ONLY valid JSON matching this schema:
   "add_conflicts": [
     {"id": "x1", "parent_id": "c1", "kind": "spec_violation|contradiction|advisory", "spec_basis": "Exact task spec or repo doc requirement violated", "statement": "Contradiction or unexpected outcome needing resolution", "side_a": "Spec / expected", "side_b": "Code / comment / actual", "pointers": ["path/file.py:10-25"], "receipt_ids": ["r1"]}
   ],
+  "downgrade_conflict_ids": [],
   "resolve_conflicts": [
     {"id": "x1", "resolution": "How verified behavior resolves the conflict", "evidence_receipt_ids": ["r5"]}
   ],
@@ -107,7 +109,8 @@ Return ONLY valid JSON matching this schema:
     }
   ],
   "outcome": "run_frontier|rollback|finish|stop_unresolved",
-  "rollback_snapshot_id": null
+  "rollback_snapshot_id": null,
+  "final_summary": ""
 }"""
 
 
@@ -124,13 +127,23 @@ def compact_tool_index(tool_receipts: str) -> str:
 def format_planner_input(
     state_payload: dict[str, Any],
     prev_invariant_errors: list[str] | None = None,
+    *,
+    extra_header: str = "",
+    compact_pending: bool = False,
 ) -> str:
     """Build the stateless planner turn prompt from GraphStore state + pending receipts."""
     graph = state_payload["graph"]
     pending = state_payload.get("pending_receipts") or []
 
+    hdr = (
+        f"CURRENT GRAPH TURN: {graph['turn']} | GOAL STATUS: {graph['goal_status']} | "
+        f"LATEST WRITE REVISION: {graph['latest_write_revision']} | CURRENT SNAPSHOT: {graph['current_snapshot_id']}"
+    )
+    if extra_header:
+        hdr = f"{hdr} | {extra_header}"
+
     parts = [
-        f"CURRENT GRAPH TURN: {graph['turn']} | GOAL STATUS: {graph['goal_status']} | LATEST WRITE REVISION: {graph['latest_write_revision']} | CURRENT SNAPSHOT: {graph['current_snapshot_id']}",
+        hdr,
         "",
         f"TASK SPECIFICATION:\n{graph['goal_statement']}",
         "",
@@ -162,6 +175,11 @@ def format_planner_input(
         parts.append("\nPENDING POOLED RECEIPTS TO INCORPORATE NOW:")
         for r in pending:
             raw_tr = str(r.get("tool_receipts") or "")
+            summary_txt = str(r.get("summary") or "")
+            diff_txt = str(r.get("code_diff") or "")
+            if compact_pending:
+                summary_txt = summary_txt[:6000]
+                diff_txt = diff_txt[:8000]
             parts.append(
                 f"\n--- RECEIPT {r['id']} (action={r['action_id']}, worker={r.get('worker_id')}, "
                 f"scope={r['tool_scope']}, thinking={r['thinking']}, write_rev={r['write_revision']}, "
@@ -169,9 +187,11 @@ def format_planner_input(
                 f"tools={r['tool_calls']}, exit={r['exit_code']}, diff={r['diff_summary'] or 'none'}, "
                 f"raw_tool_log_ref=receipts/{r['id']}.json [{len(raw_tr):,} chars]) ---"
             )
-            parts.append(f"SUMMARY:\n{r['summary']}")
-            if r.get("code_diff"):
-                parts.append(f"UNIFIED CODE DIFF:\n{r['code_diff']}")
+            parts.append(f"SUMMARY:\n{summary_txt}")
+            if r.get("artifact_manifest"):
+                parts.append(f"ARTIFACT MANIFEST:\n{r['artifact_manifest']}")
+            if diff_txt:
+                parts.append(f"UNIFIED CODE DIFF / ARCHIVE LISTING:\n{diff_txt}")
             parts.append(f"EXECUTED COMMANDS ({r['tool_calls']}):\n{compact_tool_index(raw_tr)}")
     else:
         parts.append("\nPENDING POOLED RECEIPTS: (none — cold start or invariant retry)")
@@ -191,10 +211,15 @@ async def run_planner_turn(
     *,
     reasoning_effort: str = "low",
     prev_invariant_errors: list[str] | None = None,
+    extra_header: str = "",
 ) -> dict[str, Any]:
     """Execute one completely stateless Graph Planner turn in-process against `store`."""
     state_payload = store.get_state_payload()
-    user_prompt = format_planner_input(state_payload, prev_invariant_errors=prev_invariant_errors)
+    user_prompt = format_planner_input(
+        state_payload,
+        prev_invariant_errors=prev_invariant_errors,
+        extra_header=extra_header,
+    )
     resp = await model.complete_json(
         system_prompt=GRAPH_PLANNER_SYSTEM,
         user_prompt=user_prompt,

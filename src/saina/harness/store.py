@@ -55,6 +55,7 @@ class GraphStore:
         self.goal_statement: str = goal_statement
         self.workspace_tree: str = workspace_tree
         self.goal_status: str = "open"  # open | verified | unresolved
+        self.final_summary: str = ""
         self.turn: int = 0
         self.latest_write_revision: int = 0
         self.current_snapshot_id: str = "snap_001"
@@ -580,8 +581,10 @@ class GraphStore:
             if scope == "read_write" and mutated:
                 self.latest_write_revision += 1
                 diff_text = str(payload.get("code_diff") or "")
-                if diff_text.strip():
-                    dh = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:12]
+                manifest_text = str(payload.get("artifact_manifest") or "")
+                hash_basis = (manifest_text + "\n" + diff_text).strip()
+                if hash_basis:
+                    dh = hashlib.sha256(hash_basis.encode("utf-8")).hexdigest()[:12]
                     self.diff_hashes.append({"write_revision": self.latest_write_revision, "hash": dh})
                 if payload.get("snapshot_id"):
                     self.current_snapshot_id = str(payload["snapshot_id"])
@@ -609,6 +612,7 @@ class GraphStore:
                 "snapshot_id": payload.get("snapshot_id"),
                 "workspace_mutated": mutated,
                 "diff_summary": diff_summary,
+                "artifact_manifest": str(payload.get("artifact_manifest") or ""),
                 "code_diff": str(payload.get("code_diff") or ""),
                 "summary": str(payload.get("summary") or ""),
                 "tool_receipts": str(payload.get("tool_receipts") or ""),
@@ -824,6 +828,11 @@ class GraphStore:
                 if nf and self.workspace_files[nf]["status"] == "uninspected":
                     self.workspace_files[nf]["status"] = "out_of_scope"
 
+            for did in patch.get("downgrade_conflict_ids") or []:
+                xid = str(did)
+                if xid in self.conflicts and self.conflicts[xid].status == "open":
+                    self.conflicts[xid].kind = "advisory"
+
             for res_x in patch.get("resolve_conflicts") or []:
                 if not isinstance(res_x, dict):
                     continue
@@ -935,6 +944,9 @@ class GraphStore:
             outcome = str(patch.get("outcome") or "run_frontier").strip().lower()
             effective_outcome = outcome
             self.pending_rollback_snapshot = None
+            fs = str(patch.get("final_summary") or "").strip()
+            if fs:
+                self.final_summary = fs
 
             if outcome == "finish":
                 unmet = [
@@ -1005,7 +1017,7 @@ class GraphStore:
                 "goal_status": self.goal_status,
             }
 
-    def get_frontier(self) -> dict[str, Any]:
+    def get_frontier(self, *, max_parallel: int | None = None) -> dict[str, Any]:
         """Compute runnable Action DAG frontier (parallel read-safe OR exclusive read-write)."""
         with self.lock:
             ready: list[ActionNode] = []
@@ -1026,7 +1038,7 @@ class GraphStore:
             read_safe = [a for a in ready if a.tool_scope in ("read_only", "blind_verify")]
             writers = [a for a in ready if a.tool_scope == "read_write"]
             if read_safe:
-                chosen = read_safe
+                chosen = read_safe[:max_parallel] if max_parallel is not None and max_parallel > 0 else read_safe
                 mode = "parallel" if len(chosen) > 1 else "sequential"
             elif writers:
                 chosen = [writers[0]]

@@ -105,6 +105,7 @@ class Receipt:
     modified_files: list[str] = field(default_factory=list)
     added_files: list[str] = field(default_factory=list)
     diff_summary: str = ""
+    artifact_manifest: str = ""
     code_diff: str = ""
     summary: str = ""
     tool_receipts: str = ""
