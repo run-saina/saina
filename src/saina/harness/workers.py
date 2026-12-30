@@ -403,9 +403,8 @@ class PiWorker:
                 parsed["tool_receipts"] = str(parsed["tool_receipts"]) + "\n\n" + str(n_parsed["tool_receipts"])
 
         elapsed_s = round(dur_s, 2)
-        final_text = str(parsed["final_text"])
-        if final_text == "(no assistant summary)" and stdout_b:
-            final_text = stdout_b.decode("utf-8", "replace").strip()[-4000:] or final_text
+        raw_final_text = str(parsed["final_text"])
+        has_assistant_summary = raw_final_text != "(no assistant summary)"
 
         if rc_int == 124:
             complete, stop_reason, timed_out = False, "timed_out", True
@@ -413,10 +412,14 @@ class PiWorker:
             complete, stop_reason, timed_out = False, f"exit_{rc_int}", False
         elif bool(parsed.get("last_asst_had_tools")):
             complete, stop_reason, timed_out = False, "stopped_mid_tool", False
-        elif int(parsed.get("tool_calls") or 0) > 0 and final_text == "(no assistant summary)":
+        elif int(parsed.get("tool_calls") or 0) > 0 and not has_assistant_summary:
             complete, stop_reason, timed_out = False, "empty_summary", False
         else:
             complete, stop_reason, timed_out = True, "completed", False
+
+        final_text = raw_final_text
+        if not has_assistant_summary and rc_int != 0 and stdout_b:
+            final_text = stdout_b.decode("utf-8", "replace").strip()[-4000:] or final_text
 
         in_tok = int(parsed["input_tokens"])
         cache_tok = int(parsed["cache_tokens"])

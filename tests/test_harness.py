@@ -644,3 +644,76 @@ def test_planner_prefix_immutability_and_gemini_native_cache_tokens(tmp_path: Pa
     assert oresp.ok is True
     assert oresp.cache_tokens == 4500
     assert seen_oai[0]["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_pi_worker_empty_summary_recovery_and_guard(tmp_path: Path) -> None:
+    import stat
+    from saina.harness import PiWorker
+
+    def _make_fake_pi(script_path: Path, *, emit_text_on_continue: bool) -> None:
+        script_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "sdir = pathlib.Path(args[args.index('--session-dir') + 1])\n"
+            "sdir.mkdir(parents=True, exist_ok=True)\n"
+            "sf = sdir / 'session.jsonl'\n"
+            "is_cont = '--continue' in args\n"
+            "if not is_cont:\n"
+            "    ev1 = {'type': 'message', 'message': {'role': 'assistant', 'usage': {'input': 100, 'cacheRead': 0, 'output': 20}, 'content': [{'type': 'toolCall', 'id': 'tc1', 'name': 'bash', 'arguments': {'command': 'ls'}}]}}\n"
+            "    ev2 = {'type': 'message', 'message': {'role': 'toolResult', 'toolCallId': 'tc1', 'toolName': 'bash', 'content': [{'type': 'text', 'text': 'ok'}]}}\n"
+            "    ev3 = {'type': 'message', 'message': {'role': 'assistant', 'usage': {'input': 20, 'cacheRead': 100, 'output': 5}, 'content': []}}\n"
+            "    with sf.open('a', encoding='utf-8') as fp:\n"
+            "        for e in (ev1, ev2, ev3):\n"
+            "            fp.write(json.dumps(e) + '\\n')\n"
+            "    print(json.dumps(ev3))\n"
+            "else:\n"
+            f"    content = [{{'type': 'text', 'text': 'Recovered summary text'}}] if {emit_text_on_continue!r} else []\n"
+            "    ev = {'type': 'message', 'message': {'role': 'assistant', 'usage': {'input': 10, 'cacheRead': 120, 'output': 15}, 'content': content}}\n"
+            "    with sf.open('a', encoding='utf-8') as fp:\n"
+            "        fp.write(json.dumps(ev) + '\\n')\n"
+            "    print(json.dumps(ev))\n",
+            encoding="utf-8",
+        )
+        script_path.chmod(script_path.stat().st_mode | stat.S_IEXEC)
+
+    # Case 1: 1-shot continue nudge succeeds and recovers summary + sums token usage
+    fake_ok = tmp_path / "fake_pi_ok.py"
+    _make_fake_pi(fake_ok, emit_text_on_continue=True)
+    w_ok = PiWorker(sessions_root=tmp_path / "sess_ok", pi_bin=str(fake_ok))
+    r_ok = asyncio.run(
+        w_ok.execute(
+            action={"id": "a1", "tool_scope": "read_only", "thinking": "low"},
+            worker_id="w1",
+            packet="inspect",
+            packet_path=tmp_path / "p1.md",
+            workspace=tmp_path,
+            use_continue=False,
+            known_baseline_files=[],
+        )
+    )
+    assert r_ok.complete is True
+    assert r_ok.stop_reason == "completed"
+    assert r_ok.summary == "Recovered summary text"
+    assert r_ok.tool_calls == 1
+    assert r_ok.input_tokens == 350
+    assert r_ok.cache_tokens == 220
+
+    # Case 2: nudge also emits no text while JSONL stdout is non-empty -> MUST mark empty_summary, complete=False
+    fake_empty = tmp_path / "fake_pi_empty.py"
+    _make_fake_pi(fake_empty, emit_text_on_continue=False)
+    w_empty = PiWorker(sessions_root=tmp_path / "sess_empty", pi_bin=str(fake_empty))
+    r_empty = asyncio.run(
+        w_empty.execute(
+            action={"id": "a2", "tool_scope": "read_only", "thinking": "low"},
+            worker_id="w2",
+            packet="inspect",
+            packet_path=tmp_path / "p2.md",
+            workspace=tmp_path,
+            use_continue=False,
+            known_baseline_files=[],
+        )
+    )
+    assert r_empty.complete is False
+    assert r_empty.stop_reason == "empty_summary"
+    assert r_empty.summary == "(no assistant summary)"
