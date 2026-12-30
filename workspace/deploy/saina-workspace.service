@@ -1,0 +1,22 @@
+[Unit]
+Description=Saina Harness chat workspace (private Tailscale socket)
+
+[Service]
+WorkingDirectory=%h/Projects/saina/saina-sdk-harness/workspace
+Environment=PATH=%h/.nvm/versions/node/v24.20.0/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=%h/Projects/saina/saina-sdk-harness/src
+Environment=WORKSPACE_SOCKET=%t/saina-workspace/web.sock
+Environment=LANG=C.UTF-8
+EnvironmentFile=-%h/.config/saina-workspace/service.env
+ExecStart=%h/Projects/saina/saina-sdk-harness/workspace/.venv/bin/python -B -u -m server.web
+RuntimeDirectory=saina-workspace
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
