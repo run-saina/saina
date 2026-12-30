@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
+import uuid
 
 from .types import ModelResponse
 
@@ -90,6 +91,7 @@ class OpenAICompatibleModel:
         max_backoff_s: float = 120.0,
         jitter: bool = True,
         sleep_fn: Callable[[float], None] | None = None,
+        session_id: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.model = model.removeprefix("openrouter/")
@@ -102,6 +104,7 @@ class OpenAICompatibleModel:
         self.max_backoff_s = max(self.base_backoff_s, float(max_backoff_s))
         self.jitter = bool(jitter)
         self._sleep = sleep_fn or time.sleep
+        self.session_id = (session_id or uuid.uuid4().hex).strip()
         self.extra_headers = dict(extra_headers or {})
 
     def _resolve_api_key(self) -> str:
@@ -169,10 +172,22 @@ class OpenAICompatibleModel:
             else:
                 payload["reasoning_effort"] = eff
 
+            if "api.openai.com" in self.base_url and self.session_id:
+                payload["prompt_cache_key"] = self.session_id
+
+            affinity_headers: dict[str, str] = {}
+            if self.session_id:
+                if "openrouter.ai" in self.base_url:
+                    affinity_headers["x-session-id"] = self.session_id
+                else:
+                    affinity_headers["x-session-affinity"] = self.session_id
+                    affinity_headers["x-client-request-id"] = self.session_id
+
             headers = {
                 "Authorization": f"Bearer {key}",
                 "Content-Type": "application/json",
                 "X-Title": "saina-harness",
+                **affinity_headers,
                 **self.extra_headers,
             }
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
