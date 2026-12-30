@@ -1,8 +1,5 @@
 import React, { useState, useRef, useLayoutEffect, useEffect, useMemo } from 'react'
 import {
-  Minimize2,
-  Maximize2,
-  ArrowUpRight,
   ChevronRight,
   ChevronDown,
   CircleAlert,
@@ -31,18 +28,17 @@ import {
   request,
   evidence,
   base,
-  makeTab,
   errorText,
   capital,
   Run,
-  GraphView,
-  Session,
+  InspectorView,
   Steer,
   roles,
-  saved,
-  save,
+  stepLabel,
 } from './data'
-import { Empty, Spinner, CopyText } from './chat'
+import { Empty, Spinner } from './chat'
+import { CopyText } from './copy'
+import { Diff } from './diff'
 
 type Raw = Record<string, any>
 type Point = {
@@ -394,12 +390,10 @@ export function Receipt({ sid, run, id }: { sid: string; run: string; id: string
       )}
       <h4>Worker summary</h4>
       <div className="wrap">{r.summary}</div>
-      {r.code_diff && (
+      {(r.code_diff || r.diff_summary) && (
         <>
-          <h4>
-            Code changes <CopyText text={r.code_diff} />
-          </h4>
-          <Diff text={r.code_diff} />
+          <h4>Code changes</h4>
+          <Diff key={id} data={r} />
         </>
       )}
       <h4>
@@ -407,20 +401,6 @@ export function Receipt({ sid, run, id }: { sid: string; run: string; id: string
       </h4>
       <pre className="raw">{r.tool_receipts || 'No tool results.'}</pre>
     </div>
-  )
-}
-export function Diff({ text }: { text: string }) {
-  return (
-    <pre className="raw diff">
-      {text.split('\n').map((l, i) => (
-        <span
-          key={i}
-          className={l.startsWith('+') ? 'ins' : l.startsWith('-') ? 'del' : l.startsWith('@@') ? 'line' : ''}
-        >
-          {l + '\n'}
-        </span>
-      ))}
-    </pre>
   )
 }
 function Inspector({
@@ -438,7 +418,7 @@ function Inspector({
   select: (key: string) => void
   live: boolean
 }) {
-  const { notify, refresh, open, show } = useWorkspace()
+  const { notify, refresh, workers, show } = useWorkspace()
   const [adding, add] = useState(false),
     [constraint, set] = useState('')
   const children = tree.children.get(p.id) || [],
@@ -448,7 +428,7 @@ function Inspector({
       await request(base(sid) + '/steer', { ...data, run: run.id })
       add(false)
       set('')
-      notify('Queued for the next planner turn.')
+      notify('Queued for the next step.')
       await refresh()
     } catch (e) {
       notify(errorText(e))
@@ -504,21 +484,10 @@ function Inspector({
         )}
         {worker && (
           <button
-            onClick={() =>
-              open(
-                makeTab(sid, 'trace', {
-                  run: run.id,
-                  worker: worker.n,
-                  target: run.id + '-' + worker.n,
-                  label: worker.model,
-                }),
-                'right',
-              )
-            }
+            onClick={() => workers(sid, run.id, worker.n)}
           >
             <TerminalSquare />
             Worker trace
-            <ArrowUpRight />
           </button>
         )}
       </div>
@@ -536,7 +505,7 @@ function Inspector({
                   kind: 'confirm',
                   sid,
                   title: 'Challenge this claim?',
-                  message: 'The next planner turn will mark ' + p.id + ' as falsified.',
+                  message: 'The next step will mark ' + p.id + ' as falsified.',
                   label: 'Challenge',
                   confirm: () => steer({ op: 'challenge_fact', id: p.id }),
                 })
@@ -616,10 +585,10 @@ export function RunPicker({
   ) : null
 }
 
-function Graph({ tab }: { tab: GraphView }) {
+export function Graph({ tab }: { tab: InspectorView }) {
   const { details, graph } = useWorkspace(),
     sid = tab.sid
-  const runs = details[sid]?.runs.filter((x) => x.graph) ?? []
+  const runs = details[sid]?.runs.filter((x) => x.graph || x.id === tab.run) ?? []
   const [turn, setTurn] = useState('live'),
     [mode, setMode] = useState(tab.node ? 'Tree' : 'Map')
   const [selected, set] = useState(tab.node ?? ''),
@@ -627,7 +596,7 @@ function Graph({ tab }: { tab: GraphView }) {
     [hidden, hide] = useState<string[]>([])
   const run = runs.find((x) => x.id === tab.run) ?? runs.at(-1)
   const { data, error } = useResource<GraphData>(
-    run ? evidence(sid, run.id) + '/graph?turn=' + turn : '',
+    run?.graph ? evidence(sid, run.id) + '/graph?turn=' + turn : '',
     run?.graph,
   )
   const tree = useMemo(() => (data ? points(data.graph) : null), [data])
@@ -642,11 +611,14 @@ function Graph({ tab }: { tab: GraphView }) {
     filter('')
     set(tab.node || '')
   }, [run?.id])
-  if (!run)
+  if (!run?.graph)
     return (
-      <Empty title="No graph yet" icon={<Network />}>
-        Send a task in chat to see goals, actions and verification as they happen.
-      </Empty>
+      <div className="insight">
+        {run && <RunPicker runs={runs} current={run} change={(id) => graph(sid, id, undefined, true)} />}
+        <Empty title={run ? 'No graph for this run' : 'No graph yet'} icon={<Network />}>
+          {run ? 'Open Workers to inspect this run’s activity.' : 'Harness tasks show a live graph here.'}
+        </Empty>
+      </div>
     )
   if (!tree || !data) return <div className="center">{error || <Spinner />}</div>
   const current = tree.all.get(selected),
@@ -656,7 +628,8 @@ function Graph({ tab }: { tab: GraphView }) {
     q ? (p.id + p.line + p.name + p.state).toLowerCase().includes(q.toLowerCase()) : true,
   )
   const collapsed = new Set<string>()
-  const queued = run.steers.length - (g.steer_log?.length ?? 0)
+  const queued = run.steers.length - (g.steer_log?.filter((s: Raw) => s.op !== 'user_message').length ?? 0)
+    + (run.messages?.filter((m) => m.step == null).length ?? 0)
   return (
     <div className="insight">
       <RunPicker runs={runs} current={run} change={(id) => graph(sid, id, undefined, true)} />
@@ -670,7 +643,7 @@ function Graph({ tab }: { tab: GraphView }) {
           ))}
         </div>
         <select
-          aria-label="Graph turn"
+          aria-label="Graph step"
           value={turn}
           onChange={(e) => {
             setTurn(e.target.value)
@@ -682,7 +655,7 @@ function Graph({ tab }: { tab: GraphView }) {
           </option>
           {data.turns.map((t) => (
             <option key={t} value={t}>
-              {t === 0 ? 'Initial handoff' : 'Turn ' + t}
+              {stepLabel(run, t)}
             </option>
           ))}
         </select>
@@ -754,7 +727,8 @@ function Graph({ tab }: { tab: GraphView }) {
           {data.events.map((evt, i) => (
             <details key={i}>
               <summary>
-                Turn {evt.turn} · {human(evt.kind.toLowerCase())}
+                {evt.turn ? 'Step ' + evt.turn : 'Start'} · {evt.payload?.op === 'user_message'
+                  ? 'Message received' : human(evt.kind.toLowerCase())}
               </summary>
               <p>{evt.payload?.rationale}</p>
               <pre className="raw">{JSON.stringify(evt.payload, null, 2)}</pre>
@@ -783,85 +757,6 @@ function Graph({ tab }: { tab: GraphView }) {
           select={set}
           live={turn === 'live'}
         />
-      )}
-    </div>
-  )
-}
-
-export function GraphChat({ session, children }: { session: Session; children: React.ReactNode }) {
-  const { graph, graphs, details } = useWorkspace()
-  const [large, maximize] = useState(false),
-    [width, resize] = useState(440)
-  const host = useRef<HTMLDivElement>(null),
-    view = graphs[session.id]
-  const recent = details[session.id]?.runs.at(-1)
-  useEffect(() => {
-    if (!recent?.graph || recent.route !== 'harness') return
-    const key = 'openedGraph.' + session.id
-    if (saved(key, '') === recent.id) return
-    save(key, recent.id)
-    graph(session.id, recent.id, undefined, true)
-  }, [recent?.id, recent?.route, !!recent?.graph])
-  useEffect(() => {
-    if (!view) maximize(false)
-  }, [view])
-  return (
-    <div
-      ref={host}
-      className={'conversation ' + (view ? 'with-graph ' : '') + (large && view ? 'maximized' : '')}
-    >
-      <div className="chat-space">{children}</div>
-      {view && (
-        <>
-          <div
-            className="graph-sash"
-            role="separator"
-            aria-label="Resize graph"
-            aria-orientation="vertical"
-            tabIndex={0}
-            onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId)
-              e.preventDefault()
-            }}
-            onPointerMove={(e) => {
-              if (e.currentTarget.hasPointerCapture(e.pointerId))
-                resize(Math.max(315, Math.min(760, host.current!.getBoundingClientRect().right - e.clientX)))
-            }}
-            onDoubleClick={() => resize(440)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowLeft') resize(Math.min(width + 15, 760))
-              if (e.key === 'ArrowRight') resize(Math.max(width - 15, 315))
-            }}
-          />
-          <aside
-            className="chat-graph"
-            aria-label="Reasoning graph"
-            style={{ '--graph-width': width + 'px' } as React.CSSProperties}
-          >
-            <header>
-              <Network />
-              <b>Reasoning graph</b>
-              <span className="grow" />
-              <button
-                className="icon"
-                title={large ? 'Show conversation' : 'Expand graph'}
-                aria-label={large ? 'Show conversation' : 'Expand graph'}
-                onClick={() => maximize(!large)}
-              >
-                {large ? <Minimize2 /> : <Maximize2 />}
-              </button>
-              <button
-                className="icon"
-                title="Close graph"
-                aria-label="Close graph"
-                onClick={() => graph(session.id)}
-              >
-                <X />
-              </button>
-            </header>
-            <Graph tab={view} />
-          </aside>
-        </>
       )}
     </div>
   )

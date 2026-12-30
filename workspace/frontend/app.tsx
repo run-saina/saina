@@ -1,4 +1,5 @@
 import React, { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
+import { AuthGate, SignOut } from './auth'
 import { createRoot } from 'react-dom/client'
 import {
   Archive,
@@ -8,6 +9,7 @@ import {
   Columns2,
   Ellipsis,
   Folder,
+  Globe,
   Keyboard,
   MessageSquare,
   Network,
@@ -30,15 +32,16 @@ import {
   base,
   chat,
   makeTab,
-  names,
+  terminalTab,
   relative,
   Session,
+  Term,
   Model,
   Provider,
   Detail,
   Edge,
   Tab,
-  GraphView,
+  InspectorView,
   ModalSpec,
   Draft,
   Workspace,
@@ -60,21 +63,18 @@ import {
 } from './layout'
 import { Chat, Spinner, Mark } from './chat'
 import { Dialog } from './dialogs'
-import { GraphChat } from './graph'
-import { Workers, Trace, FileView, Explorer } from './panels'
+import { Conversation } from './conversation'
+import { FileView, Explorer } from './panels'
 import '@xterm/xterm/css/xterm.css'
 import './style.css'
 
 const Terminal = lazy(() => import('./terminal'))
 const map = {
   chat: MessageSquare,
-  workers: Boxes,
   files: Folder,
-  trace: SquareTerminal,
   terminal: SquareTerminal,
 }
-const label = { chat: 'Chat', workers: 'Workers', files: 'Files', terminal: 'Terminal', trace: 'Activity' }
-const dockTools = ['workers'] as const
+const label = { chat: 'Chat', files: 'Files', terminal: 'Terminal' }
 const dragType = 'application/x-saina-tab'
 type Drop = { panel: string; edge: Edge; before?: string }
 interface Dock {
@@ -133,6 +133,7 @@ function ActivityBar({
         <Folder />
       </button>
       <span className="grow" />
+      <SignOut />
       <button title="Settings" aria-label="Settings" onClick={() => show({ kind: 'settings', sid: current })}>
         <Settings2 />
       </button>
@@ -140,7 +141,7 @@ function ActivityBar({
   )
 }
 function Sidebar({ current, view, selected }: { current: string; view: string; selected?: string }) {
-  const { sessions, sidebar, create, show, online, open, mobile } = useWorkspace()
+  const { sessions, sidebar, show, online, open, mobile } = useWorkspace()
   const dock = React.useContext(LayoutCtx)
   const visible = sessions.filter((s) => !s.archived)
   const busy = visible.filter((s) => s.busy).length
@@ -181,9 +182,9 @@ function Sidebar({ current, view, selected }: { current: string; view: string; s
       ) : (
         <>
           <div className="side-actions">
-            <button className="new" onClick={() => create()}>
+            <button className="new" onClick={() => show({ kind: 'new-tab', sid: current, pane: dock.active })}>
               <Plus />
-              New session<kbd>⇧ ⌘ O</kbd>
+              New tab<kbd>⇧ ⌘ O</kbd>
             </button>
             <button onClick={() => show({ kind: 'search', sid: current })}>
               <Search />
@@ -273,17 +274,13 @@ function Panel({ tab }: { tab: Tab }) {
   switch (tab.kind) {
     case 'chat':
       return (
-        <GraphChat session={session}>
+        <Conversation session={session}>
           <Chat session={session} />
-        </GraphChat>
+        </Conversation>
       )
 
-    case 'workers':
-      return <Workers session={session} tab={tab} />
     case 'files':
-      return <FileView sid={session.id} path={tab.target!} line={tab.line} back={() => close(tab.key)} />
-    case 'trace':
-      return <Trace session={session} tab={tab} />
+      return <FileView key={session.project || session.id} sid={session.id} path={tab.target!} line={tab.line} back={() => close(tab.key)} />
     case 'terminal':
       return (
         <Suspense
@@ -396,7 +393,7 @@ function Pane({ pane: p }: { pane: Group }) {
                 <button
                   className="icon close"
                   aria-label={'Close ' + title}
-                  title="Close panel"
+                  title={t.kind === 'terminal' ? 'Close tab and keep the terminal running. Use End to stop it.' : 'Close panel'}
                   onClick={() => w.close(t.key)}
                 >
                   <X />
@@ -407,38 +404,34 @@ function Pane({ pane: p }: { pane: Group }) {
         </div>
         <button
           className="icon add-tab"
-          title="New session tab"
-          aria-label="New session tab"
-          onClick={() => w.create('center', p.id)}
+          title="New tab"
+          aria-label="New tab"
+          aria-haspopup="dialog"
+          onClick={() => w.show({ kind: 'new-tab', sid, pane: p.id })}
         >
           <Plus />
         </button>
         <span className="grow" />
         <div className="pane-tools">
-          {activeTab.kind === 'chat' && (
-            <button
-              className={w.graphs[sid] ? 'on' : ''}
-              title="Toggle graph in this chat"
-              aria-label="Graph"
-              aria-pressed={!!w.graphs[sid]}
-              onClick={() => w.graph(sid)}
-            >
-              <Network />
-              <span>Graph</span>
-            </button>
-          )}
-          {dockTools.map((kind) => {
-            const Glyph = map[kind]
+          {activeTab.kind === 'chat' && (['browser', 'graph', 'workers'] as const).map((mode) => {
+            const state = w.sessions.find((s) => s.id === sid)?.browser
+            if (mode === 'browser' && state === undefined) return null
+            const view = w.inspectors[sid]
+            const selected = !!view && (view.mode ?? 'graph') === mode
+            const Glyph = mode === 'browser' ? Globe : mode === 'graph' ? Network : Boxes
+            const waiting = mode === 'browser' && state?.waiting
+            const name = mode === 'browser' ? 'Browser' : mode === 'graph' ? 'Graph' : 'Workers'
             return (
               <button
-                key={kind}
-                className={activeTab.kind === kind ? 'on' : ''}
-                title={'Open ' + label[kind].toLowerCase()}
-                aria-label={label[kind]}
-                onClick={() => w.open(makeTab(sid, kind), 'right', p.id)}
+                key={mode}
+                className={waiting ? 'waiting' : selected ? 'on' : ''}
+                title={waiting ? 'Saina is waiting for browser control' : 'Toggle ' + mode + ' in this chat'}
+                aria-label={name}
+                aria-pressed={selected}
+                onClick={() => w[mode](sid)}
               >
                 <Glyph />
-                <span>{label[kind]}</span>
+                <span>{name}</span>
               </button>
             )
           })}
@@ -518,7 +511,7 @@ function App() {
   const [sessions, list] = useState<Session[]>([]),
     [details, detail] = useState<Record<string, Detail>>({}),
     [providers, models] = useState<Provider[]>([])
-  const [graphs, updateGraphs] = useState<Record<string, GraphView>>(saved('graphs', {}))
+  const [inspectors, updateInspectors] = useState<Record<string, InspectorView>>(() => saved('inspectors', saved('graphs', {})))
   const [tree, root] = useState<Layout | null>(null),
     [active, activate] = useState(saved('active', '')),
     [modal, show] = useState<ModalSpec | null>(null)
@@ -581,7 +574,7 @@ function App() {
           t = filterTree(
             t,
             (tab) =>
-              String(tab.kind) !== 'graph' &&
+              ['chat', 'files', 'terminal'].includes(tab.kind) &&
               (tab.kind !== 'files' || !!tab.target) &&
               seen.has(tab.sid) &&
               (tab.kind !== 'terminal' ||
@@ -670,8 +663,8 @@ function App() {
     save('drafts', drafts)
   }, [drafts])
   useEffect(() => {
-    save('graphs', graphs)
-  }, [graphs])
+    save('inspectors', inspectors)
+  }, [inspectors])
   function drawer(next: string) {
     switchView(next)
     save('drawer', next)
@@ -762,36 +755,50 @@ function App() {
     const first = providers.find((p) => p.models.length)
     return first?.models.find((m) => m.selected) ?? first?.models[0]
   }
-  async function terminal(id: string, backend: string, run?: string, worker?: number, readonly?: boolean) {
+  const terminal: Workspace['terminal'] = async (id, backend, { pane, ...options } = {}) => {
     try {
-      const t = await request(base(id) + '/terminal', { backend, run, worker, readonly })
-      await refresh()
-      open(makeTab(id, 'terminal', { target: t.id, label: names[backend] }), 'right')
+      const t = await request<Term>(base(id) + '/terminal', { backend, ...options })
+      list((old) => old.map((s) => s.id === id
+        ? { ...s, terminals: [...(s.terminals ?? []).filter((v) => v.id !== t.id), t] }
+        : s))
+      open(terminalTab(id, t), backend === 'shell' ? 'center' : 'right', pane)
     } catch (e) {
       notify(errorText(e))
     }
   }
-  function graph(id: string, run?: string, node?: string, force = false) {
-    updateGraphs((previous) => {
-      const view = previous[id],
-        next = { ...previous }
-      const visible = view?.run ?? details[id]?.runs.findLast((r) => r.graph)?.id
-      if (!force && view && (!run || run === visible) && !node) delete next[id]
-      else next[id] = { sid: id, run, node }
+  function graph(sid: string, run?: string, node?: string, force = false) {
+    inspect({ sid, mode: 'graph', run, node }, force)
+  }
+  function workers(sid: string, run?: string, worker?: number, force = false) {
+    inspect({ sid, mode: 'workers', run, worker }, force || worker !== undefined)
+  }
+  function inspect(requested: InspectorView, force: boolean) {
+    const { sid: id, mode, run } = requested
+    updateInspectors((previous) => {
+      const view = previous[id]
+      const next = { ...previous }
+      const runs = details[id]?.runs ?? []
+      const relevant = (r: Detail['runs'][number]) => !!r.graph || (mode === 'workers' && !!r.workers?.length)
+      const visible = runs.find((r) => r.id === view?.run) ?? runs.findLast(relevant)
+      if (!force && view && (view.mode ?? 'graph') === mode && (!run || run === visible?.id)) {
+        delete next[id]
+      } else {
+        next[id] = { ...requested, run: run ?? visible?.id }
+      }
       return next
     })
     const target = chat(id)
     if (!treeRef.current || !leaves(treeRef.current).some((p) => p.active === target.key)) open(target)
   }
   const onKey = (e: KeyboardEvent) => {
-    if (!sid || modal || (e.target as HTMLElement).closest('.xterm')) return
+    if (!sid || modal || (e.target as HTMLElement).closest('.xterm, .browser-view')) return
     const key = e.key.toLowerCase(),
       cmd = e.metaKey || e.ctrlKey
     if (cmd && key === 'k') {
       show({ kind: 'search', sid })
     } else if (cmd && key === 'b') sidebar(!left)
     else if (cmd && key === '\\') create('right')
-    else if (cmd && e.shiftKey && key === 'o') create()
+    else if (cmd && e.shiftKey && key === 'o') show({ kind: 'new-tab', sid, pane: current.current })
     else if (cmd && e.shiftKey && key === 'e') open(makeTab(sid, 'files'), 'right')
     else if (cmd && e.shiftKey && key === 'g') graph(sid)
     else if (key === '/' && !(e.target as HTMLElement).matches('input,textarea,select')) {
@@ -814,7 +821,9 @@ function App() {
     )
   const w: Workspace = {
     graph,
-    graphs,
+    browser: (sid, force = false) => inspect({ sid, mode: 'browser' }, force),
+    workers,
+    inspectors,
     sessions,
     details,
     providers,
@@ -890,4 +899,8 @@ function App() {
     </Context.Provider>
   )
 }
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(
+  <AuthGate>
+    <App />
+  </AuthGate>,
+)

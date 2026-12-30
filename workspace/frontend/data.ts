@@ -1,6 +1,7 @@
 import React from 'react'
+import { lock, protectedUrl } from './auth'
 export const native = ['codex', 'claude', 'agy']
-export const names: Record<string, string> = { codex: 'Codex', claude: 'Claude Code', agy: 'Antigravity' }
+export const names: Record<string, string> = { shell: 'Terminal', codex: 'Codex', claude: 'Claude Code', agy: 'Antigravity' }
 export const roles: Record<string, string> = {
   read_only: 'Investigate',
   read_write: 'Implement',
@@ -31,20 +32,26 @@ export type Provider = {
   hasKey?: boolean
 }
 export type Routing = Record<string, Model | undefined>
-export type Term = { id: string; backend: string; started: number; readonly: boolean; exit: number | null }
+export type Term = { id: string; number?: number; backend: string; started: number; readonly: boolean; exit: number | null }
 export type Session = {
   id: string
   title: string
   archived?: boolean
+  deepWork?: boolean
   created: number
   updated: number
   model?: Model
   routing?: Routing
   source?: string
+  trusted?: boolean
+  canTrust?: boolean
+  project?: string
   busy?: boolean
   phase?: string
   last?: string
   terminals?: Term[]
+  writableTerminal?: boolean
+  browser?: { open: boolean; manual: boolean; waiting: boolean; notice: string } | null
 }
 export type Worker = {
   n: number
@@ -72,12 +79,14 @@ export type Run = {
   attachments: string[]
   graph: number
   selection: Model
+  deepWork?: boolean
   answer?: string
   error?: string
   route?: 'chat' | 'single_worker' | 'harness'
   initialRoute?: string
   escalation?: { reason: string; trigger: string; dependents?: string[] }
   single?: boolean
+  changes?: { id: string; revision: number }[]
   finalSummary?: string
   note?: string
   streaming?: boolean
@@ -86,28 +95,41 @@ export type Run = {
   steps?: { turn: number; text: string; outcome: string }[]
   workers?: Worker[]
   steers: Steer[]
+  messages?: { id: string; text: string; created: number; step: number | null }[]
   updated?: number
   ended?: number
   readOnly?: boolean
   outcome?: string
 }
-export type Detail = { session: Session; path: string; runs: Run[] }
-export type Kind = 'chat' | 'workers' | 'files' | 'terminal' | 'trace'
+export function stepLabel(run: Run, step: number) {
+  if (step === 0) return 'Initial handoff'
+  const outcome = run.steps?.find((s) => s.turn === step)?.outcome
+  const roles = new Set(run.workers?.filter((w) => w.turn === step).map((w) => w.role))
+  let action = 'Review findings'
+  if (outcome === 'finish') action = 'Wrap up'
+  else if (outcome === 'stop_unresolved') action = 'Report what’s unresolved'
+  else if (outcome === 'rollback') action = 'Revisit the approach'
+  else if (roles.has('read_write')) action = 'Make changes'
+  else if (roles.has('blind_verify')) action = 'Check results'
+  else if (roles.has('read_only')) action = 'Gather evidence'
+  return 'Step ' + step + ' · ' + action
+}
+
+export type Detail = { session: Session; path: string; folderError?: string; empty: boolean; runs: Run[] }
+export type Kind = 'chat' | 'files' | 'terminal'
 export type Tab = {
   key: string
   sid: string
   kind: Kind
   target?: string
   label?: string
-  run?: string
-  worker?: number
-  node?: string
   line?: number
 }
-export type GraphView = { sid: string; run?: string; node?: string }
+export type InspectorView = { sid: string; run?: string; mode?: 'graph' | 'workers' | 'browser'; node?: string; worker?: number }
 export type Edge = 'left' | 'right' | 'top' | 'bottom' | 'center'
 export type ModalSpec = {
   kind:
+    | 'new-tab'
     | 'settings'
     | 'folder'
     | 'rename'
@@ -129,6 +151,7 @@ export type ModalSpec = {
   label?: string
   pane?: string
 }
+export const explorerFileType = 'application/x-saina-workspace-file'
 export type Draft = { text: string; files: string[] }
 export const base = (sid: string) => '/api/s/' + sid
 export const evidence = (sid: string, rid: string) => base(sid) + '/r/' + rid
@@ -139,6 +162,9 @@ export const makeTab = (sid: string, kind: Kind, opts: Partial<Tab> = {}): Tab =
   kind,
   ...opts,
 })
+export const terminalTitle = (t: Term) => t.number ? 'Terminal ' + t.number : names[t.backend]
+export const terminalTab = (sid: string, t: Term) =>
+  makeTab(sid, 'terminal', { target: t.id, label: terminalTitle(t) })
 export const short = (m?: Model) =>
   !m
     ? 'Select model'
@@ -188,7 +214,8 @@ export async function request<T = any>(url: string, body?: unknown, signal?: Abo
     }
     opts.body = body instanceof Blob ? body : JSON.stringify(body)
   }
-  const r = await fetch(url, opts)
+  const r = await fetch(protectedUrl(url), opts)
+  if (r.status === 401) lock()
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Request failed (' + r.status + ').')
   return (r.headers.get('content-type')?.startsWith('image/') ? await r.blob() : await r.json()) as T
 }
@@ -218,7 +245,9 @@ export function useResource<T>(url: string, stamp?: string | number, interval = 
   return state.url === url ? state : { url }
 }
 export interface Workspace {
-  graphs: Record<string, GraphView>
+  inspectors: Record<string, InspectorView>
+  browser: (sid: string, force?: boolean) => void
+  workers: (sid: string, run?: string, worker?: number, force?: boolean) => void
   graph: (sid: string, run?: string, node?: string, force?: boolean) => void
   sessions: Session[]
   details: Record<string, Detail>
@@ -236,7 +265,12 @@ export interface Workspace {
   edit: (sid: string, changes: Partial<Draft>) => void
   loadModels: (refresh?: boolean) => Promise<void>
   model: (sid: string) => Model | undefined
-  terminal: (sid: string, backend: string, run?: string, worker?: number, readonly?: boolean) => Promise<void>
+  terminal: (sid: string, backend: string, options?: {
+    run?: string
+    worker?: number
+    readonly?: boolean
+    pane?: string
+  }) => Promise<void>
   focus: (sid: string) => void
   sidebar: (open: boolean) => void
 }

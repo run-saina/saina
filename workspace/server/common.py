@@ -103,6 +103,10 @@ def contained(root, relative, *, file=False):
 
 
 def workspace(folder):
+    project = read(folder / "session.json", {}).get("project")
+    if project:
+        require(trusted(folder), "Trusted host access is disabled. Choose session files.")
+        return project_path(project)
     return folder / "files"
 
 
@@ -114,3 +118,31 @@ def safe_line(value, limit=128):
         "Please enter a valid name.",
     )
     return value.strip()
+
+
+def host_policy():
+    """Opt-in on the server. A browser cannot grant host access by itself."""
+    config = read(CONFIG / "host.json", {})
+    return config if config.get("enabled") is True else {}
+
+
+def trusted(folder):
+    return bool(host_policy() and read(folder / "session.json", {}).get("trusted") is True)
+
+
+def project_roots():
+    return [Path(p).expanduser().resolve() for p in host_policy().get("roots", ["~/Projects"])]
+
+
+def project_path(name, *, browsing=False):
+    require(isinstance(name, str) and name.startswith("/") and "\0" not in name, "Select a project folder.")
+    path = Path(name)
+    roots = project_roots()
+    require(path.resolve() == path and path.is_dir(), "Project is missing or moved. Choose a folder again.")
+    require(any(path.is_relative_to(root) for root in roots), "Outside the configured project roots.")
+    require(browsing or path not in roots, "Select a project within a root.")
+    for private in (DATA, CONFIG, Path.home() / ".config/saina-workspace"):
+        require(not path.is_relative_to(private) and (browsing or not private.is_relative_to(path)),
+                "Workspace service directories are private.")
+    require(os.access(path, os.R_OK | os.X_OK), "Cannot read this project.")
+    return path

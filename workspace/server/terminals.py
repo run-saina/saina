@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+from itertools import count
 import json
 import os
 import pty
@@ -15,14 +16,18 @@ from collections import deque
 
 from aiohttp import WSMsgType, web
 
-from .common import NAMES, now, read, require, run_dir, uid, workspace
+from .common import NAMES, now, read, require, run_dir, trusted, uid, workspace
 from .isolation import invocation
 
 
 class Terminal:
+    shell_numbers = count(1)
+
     def __init__(self, folder, provider, readonly):
         self.folder, self.provider = folder, provider
+        self.cwd = workspace(folder)
         self.id, self.started, self.readonly = uid(), now(), readonly
+        self.number = next(self.shell_numbers) if provider == "shell" else None
         self.exit = self.proc = self.fd = None
         self.buffer = deque()
         self.size = 0
@@ -32,6 +37,7 @@ class Terminal:
         return {
             "id": self.id,
             "backend": self.provider,
+            "number": self.number,
             "started": self.started,
             "readonly": self.readonly,
             "exit": self.exit,
@@ -39,16 +45,23 @@ class Terminal:
 
     async def start(self, data):
         k = self.provider
-        require(k in NAMES)
+        require(k in NAMES or k == "shell", "Unknown terminal type.")
+        if k == "shell":
+            require("run" not in data and "worker" not in data, "A shell cannot resume a worker.")
         base = self.folder / "terminals" / self.id
         home = base / "home"
         args = {
+            "shell": [],
             "codex": ["--sandbox", "read-only" if self.readonly else "workspace-write"],
             "claude": ["--strict-mcp-config"],
             "agy": ["--no-server"],
         }[k]
         if data.get("run"):
             run = run_dir(self.folder, data["run"])
+            request = read(run / "request.json")
+            require(request.get("trusted", False) == trusted(self.folder)
+                    and request.get("cwd", str(self.folder / "files")) == str(self.cwd),
+                    "Return to the original working directory and access mode to resume this worker.")
             worker = read(run / "status.json")["workers"][int(data["worker"])]
             require(
                 worker["backend"] == k
@@ -61,7 +74,8 @@ class Terminal:
             home = run / "homes" / worker["worker"]
             args += [{"codex": "resume", "claude": "--resume", "agy": "--conversation"}[k], worker["thread"]]
         cmd = invocation(
-            k, args, home, base / "scratch", workspace(self.folder), write=not self.readonly, terminal=True
+            k, args, home, base / "scratch", self.cwd, write=not self.readonly,
+            terminal=True, trusted=trusted(self.folder)
         )
         self.fd, slave = pty.openpty()
         try:

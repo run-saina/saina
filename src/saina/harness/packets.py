@@ -9,8 +9,21 @@ Enforces strict hypothesis-blindness for `blind_verify` workers, plus:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
+
+
+def user_updates(graph: dict[str, Any]) -> str:
+    messages = [item["text"] for item in graph.get("steer_log", [])
+                if item.get("op") == "user_message" and item.get("text")]
+    if not messages:
+        return ""
+    return (
+        "USER FOLLOW-UPS (oldest first). Apply these to the original task. Later clarifications "
+        "take precedence over earlier requests. Keep the assigned tool permissions.\n"
+        + json.dumps(messages, ensure_ascii=False) + "\n\n"
+    )
 
 
 def compile_worker_packet(
@@ -175,6 +188,7 @@ def compile_worker_packet(
             f"{role_hdr}\n\n"
             f"{file_scope_block}"
             f"ORIGINAL TASK SPECIFICATION:\n{graph['goal_statement']}\n\n"
+            f"{user_updates(graph)}"
             f"ASSIGNED ACTION ({action['id']} — {action['title']}):\n{action['instruction']}\n"
             f"Expected observation: {action.get('expected_observation') or ''}\n\n"
             f"CONDITIONS TO VERIFY:\n{conds or '  (none)'}\n\n"
@@ -185,6 +199,7 @@ def compile_worker_packet(
     if is_continue:
         return (
             f"{role_hdr}\n\n"
+            f"{user_updates(graph)}"
             f"ASSIGNED ACTION ({action['id']} — {action['title']}):\n{action['instruction']}\n"
             f"Expected observation: {action.get('expected_observation') or ''}\n\n"
             f"CURRENT CONDITIONS:\n{conds}\n\n"
@@ -196,6 +211,7 @@ def compile_worker_packet(
     return (
         f"{role_hdr}\n\n"
         f"ORIGINAL TASK SPECIFICATION:\n{graph['goal_statement']}\n\n"
+        f"{user_updates(graph)}"
         f"ASSIGNED ACTION ({action['id']} — {action['title']}):\n{action['instruction']}\n"
         f"Expected observation: {action.get('expected_observation') or ''}\n\n"
         f"CURRENT GRAPH CONDITIONS & SUB-CONDITIONS:\n{conds or '  (none)'}\n\n"

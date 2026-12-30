@@ -14,7 +14,7 @@ import tarfile
 import time
 from typing import Any
 
-from .scanner import IGNORE_DIRS
+from .scanner import IGNORE_DIRS, is_venv
 from .types import Receipt
 
 
@@ -89,7 +89,7 @@ class LocalSnapshotManager:
             cur_dir = Path(dirpath)
             dirnames[:] = sorted(
                 d for d in dirnames
-                if d not in IGNORE_DIRS and not d.startswith(".saina") and not self._is_excluded(cur_dir / d)
+                if d not in IGNORE_DIRS and not d.startswith(".saina") and not self._is_excluded(cur_dir / d) and not is_venv(cur_dir / d)
             )
             for fn in sorted(filenames):
                 full = cur_dir / fn

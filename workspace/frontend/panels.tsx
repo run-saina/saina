@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowUpRight,
-  Boxes,
   ChevronDown,
   ChevronRight,
   Download,
@@ -20,11 +19,12 @@ import {
 } from 'lucide-react'
 import {
   useWorkspace,
-  Tab,
-  Run,
   Worker,
   Session,
   makeTab,
+  terminalTab,
+  explorerFileType,
+  terminalTitle,
   base,
   evidence,
   chat,
@@ -35,49 +35,33 @@ import {
   clock,
   useResource,
 } from './data'
-import { CopyText, Empty, ProviderMark, Spinner, Markdown } from './chat'
-import { RunPicker, Diff } from './graph'
+import { CopyText } from './copy'
+import { Changes, Empty, ProviderMark, Spinner, Markdown } from './chat'
+import { RunPicker } from './graph'
 
-export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
-  const { details, open, show, terminal } = useWorkspace(),
+export function Workers({ session: s, runId }: { session: Session; runId?: string }) {
+  const { details, open, workers, terminal } = useWorkspace(),
     sid = s.id
   const runs = details[sid]?.runs.filter((x) => x.graph || x.workers?.length) ?? []
-  const [rid, select] = useState(tab.run ?? '')
   const [starting, set] = useState('')
-  const run = runs.find((x) => x.id === rid) ?? runs.at(-1)
+  const run = runs.find((x) => x.id === runId) ?? runs.at(-1)
   const start = async (k: string, readonly = false) => {
     set(k)
     try {
-      await terminal(sid, k, undefined, undefined, readonly)
+      await terminal(sid, k, { readonly })
     } finally {
       set('')
     }
   }
   return (
     <div className="workers scroll">
-      <div className="panel-title">
-        <Boxes />
-        <h3>Workers</h3>
-        <button className="small" onClick={() => show({ kind: 'settings', sid })}>
-          Configure
-        </button>
-      </div>
-      {run && <RunPicker runs={runs} current={run} change={select} />}
+      {run && <RunPicker runs={runs} current={run} change={(id) => workers(sid, id, undefined, true)} />}
       {run?.workers?.length ? (
         run.workers.map((w) => (
           <button
             className="task-row"
             key={w.n}
-            onClick={() =>
-              open(
-                makeTab(sid, 'trace', {
-                  target: run.id + '-' + w.n,
-                  run: run.id,
-                  worker: w.n,
-                  label: names[w.backend],
-                }),
-              )
-            }
+            onClick={() => workers(sid, run.id, w.n)}
           >
             <span>
               <ProviderMark id={w.backend} />
@@ -91,7 +75,7 @@ export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
             </span>
             <b>{w.title}</b>
             <small>
-              {w.turn ? 'Turn ' + w.turn : 'Single worker'} · {w.model}
+              {w.turn ? 'Step ' + w.turn : 'Single worker'} · {w.model}
               {w.commands !== undefined ? ' · ' + w.commands + ' commands' : ''}
             </small>
           </button>
@@ -99,7 +83,7 @@ export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
       ) : (
         <p className="muted">
           {s.busy
-            ? 'Waiting for the planner to assign a task.'
+            ? 'Waiting for the next assignment.'
             : 'Worker activity will appear here when Saina starts a task.'}
         </p>
       )}
@@ -108,10 +92,10 @@ export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
         <button
           className="setting"
           key={t.id}
-          onClick={() => open(makeTab(sid, 'terminal', { target: t.id, label: names[t.backend] }))}
+          onClick={() => open(terminalTab(sid, t))}
         >
-          <ProviderMark id={t.backend} />
-          {names[t.backend]}
+          {t.backend === 'shell' ? <SquareTerminal /> : <ProviderMark id={t.backend} />}
+          {terminalTitle(t)}
           <span className="grow" />
           <small>
             {t.exit === null ? (t.readonly ? 'Read-only' : 'Live') : 'Exited'} · {clock(t.started)}
@@ -122,7 +106,7 @@ export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
       <p className="muted">
         {s.busy
           ? 'New terminals have read-only access while the harness is running.'
-          : 'Interactive terminals use this session’s files. End a writable terminal before starting another harness run.'}
+          : 'Terminals share this session’s files. Closing a tab leaves the terminal running. Use End to stop it.'}
       </p>
       {native.map((k) => (
         <div className="native-choice" key={k}>
@@ -147,14 +131,15 @@ export function Workers({ session: s, tab }: { session: Session; tab: Tab }) {
     </div>
   )
 }
+import { protectedUrl } from './auth'
 type TraceData = { worker: Worker; packet: string; events: { type: string; text: string; time: number }[] }
-export function Trace({ tab, session: s }: { tab: Tab; session: Session }) {
+export function Trace({ runId, index, session: s }: { runId: string; index: number; session: Session }) {
   const { terminal, details, graph } = useWorkspace(),
     sid = s.id
-  const run = details[sid]?.runs.find((r) => r.id === tab.run)
-  const live = run?.workers?.[tab.worker!]?.state === 'running'
+  const run = details[sid]?.runs.find((r) => r.id === runId)
+  const live = run?.workers?.[index]?.state === 'running'
   const { data, error } = useResource<TraceData>(
-    evidence(sid, tab.run!) + '/trace?n=' + tab.worker,
+    evidence(sid, runId) + '/trace?n=' + index,
     live ? 'live' : 'done',
     live ? 1600 : 0,
   )
@@ -195,7 +180,7 @@ export function Trace({ tab, session: s }: { tab: Tab; session: Session }) {
           </button>
         </div>
         {!s.busy && w.thread && (
-          <button className="small" onClick={() => terminal(sid, w.backend, tab.run, tab.worker)}>
+          <button className="small" onClick={() => terminal(sid, w.backend, { run: runId, worker: index })}>
             <SquareTerminal />
             Resume in CLI
           </button>
@@ -288,7 +273,7 @@ export function FileView({
         <button className="icon" title="Refresh file" onClick={() => reload(stamp + 1)}>
           <RefreshCw />
         </button>
-        <a className="icon" title="Download" download href={url + '&download=1'}>
+        <a className="icon" title="Download" download href={protectedUrl(url + '&download=1')}>
           <Download />
         </a>
         {data && !(data instanceof Blob) && <CopyText text={data.text} />}
@@ -333,64 +318,6 @@ export function FileView({
   )
 }
 
-function Changes({ sid, run }: { sid: string; run: Run }) {
-  const { graph } = useWorkspace()
-  const url = evidence(sid, run.id)
-  const { data, error } = useResource<any>(url + (run.single ? '/single' : '/graph'), run.graph)
-  const receipts: any[] = data?.graph?.receipt_index.filter((r: any) => r.tool_scope === 'read_write') || []
-  const [choice, set] = useState('')
-  const id = choice || receipts.at(-1)?.id
-  const resp = useResource<any>(id ? url + '/receipt?id=' + encodeURIComponent(id) : '')
-  if (error || resp.error) return <p className="alert">{error || resp.error}</p>
-  if (!data)
-    return (
-      <div className="center">
-        <Spinner />
-      </div>
-    )
-  if (run.single)
-    return (
-      <div className="changes scroll">
-        <p>{data.diff_summary || 'No edits recorded.'}</p>
-        {data.code_diff && (
-          <>
-            <CopyText text={data.code_diff} />
-            <Diff text={data.code_diff} />
-          </>
-        )}
-      </div>
-    )
-  if (!id)
-    return (
-      <Empty title="No changes recorded" icon={<GitCompare />}>
-        Changes will appear when a worker edits files.
-      </Empty>
-    )
-  return (
-    <div className="changes scroll">
-      <div className="dialog-line">
-        <select aria-label="Write revision" value={id} onChange={(e) => set(e.target.value)}>
-          {receipts.map((r) => (
-            <option value={r.id} key={r.id}>
-              Revision {r.write_revision} · {r.id}
-            </option>
-          ))}
-        </select>
-        <button className="small" onClick={() => graph(sid, run.id, id, true)}>
-          <Network />
-          Evidence
-        </button>
-      </div>
-      <p>{resp.data?.diff_summary || 'No text changes for this revision.'}</p>
-      {resp.data?.code_diff && (
-        <>
-          <CopyText text={resp.data.code_diff} />
-          <Diff text={resp.data.code_diff} />
-        </>
-      )}
-    </div>
-  )
-}
 type TreeProps = {
   session: Session
   dir: string
@@ -420,10 +347,10 @@ function Directory(props: TreeProps) {
       <small style={{ paddingLeft: 18 + depth * 14 }}>Empty folder</small>
     ) : (
       <Empty title="This folder is empty" icon={<FolderOpen />}>
-        Attach files in chat or import a project copy.
-        {!s.busy && !s.source && (
+        {s.project ? 'This is the live working directory.' : 'Attach files or choose a working directory.'}
+        {!s.busy && !s.source && !s.project && (
           <button className="small" onClick={() => show({ kind: 'folder', sid: s.id })}>
-            Import folder
+            Choose folder
           </button>
         )}
       </Empty>
@@ -439,7 +366,13 @@ function Directory(props: TreeProps) {
               <button
                 aria-expanded={f.dir ? active : undefined}
                 aria-current={selected === f.path ? 'page' : undefined}
-                title={f.path + (f.dir ? '' : ' · ' + humanBytes(f.size))}
+                title={f.path + (f.dir ? '' : ' · ' + humanBytes(f.size) + ' · Drag into chat to reference')}
+                draggable={!f.dir}
+                onDragStart={(e) => {
+                  if (f.dir) return
+                  e.dataTransfer.setData(explorerFileType, s.id + ':' + f.path)
+                  e.dataTransfer.effectAllowed = 'copy'
+                }}
                 style={{ paddingLeft: 8 + depth * 14 }}
                 onClick={() =>
                   f.dir
@@ -466,7 +399,7 @@ function Directory(props: TreeProps) {
 }
 
 export function Explorer({ session: s, selected }: { session: Session; selected?: string }) {
-  const { details, draft } = useWorkspace(),
+  const { details, draft, show } = useWorkspace(),
     sid = s.id
   const [q, filter] = useState(''),
     [diff, mode] = useState(false),
@@ -494,9 +427,10 @@ export function Explorer({ session: s, selected }: { session: Session; selected?
         )}
       </div>
       <div className="folder-name">
-        <span className="truncate" title={s.title}>
-          {s.source?.split('/').pop() || s.title}
-        </span>
+        <button className="folder-switch" title="Change working directory"
+          onClick={() => show({ kind: 'folder', sid })}>
+          <span className="truncate">{s.project?.split('/').pop() || s.source?.split('/').pop() || s.title}</span>
+        </button>
         {details[sid] && <CopyText text={details[sid].path} />}
       </div>
       {diff ? (
@@ -523,6 +457,7 @@ export function Explorer({ session: s, selected }: { session: Session; selected?
           </label>
           <div className="filelist scroll">
             <Directory
+              key={s.project || sid}
               session={s}
               dir=""
               depth={0}

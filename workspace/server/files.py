@@ -24,6 +24,11 @@ EXCLUDED = [
     ".venv*",
     ".env",
     ".env.*",
+    "*.env",
+    "*.env.*",
+    ".*-venv",
+    ".kaggle",
+    "kaggle.json",
     "*.key",
     "*.pem",
     "*.p12",
@@ -112,6 +117,7 @@ def import_copy(target, source):
                 require(total <= MAX_COPY, "This copy exceeds 512 MiB. Choose a smaller folder.")
                 shutil.copy2(path, sub / name, follow_symlinks=False)
                 count += 1
+        require(count, "No importable files here. Choose a different folder.")
         dest.replace(target)
     return {"source": source, "count": count, "size": total}
 

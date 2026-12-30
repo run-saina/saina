@@ -354,6 +354,7 @@ class Harness:
         workspace: Path | str = ".",
         state_dir: Path | str | None = None,
         routing_policy: RoutingPolicy | None = None,
+        snapshot_factory: Any = LocalSnapshotManager,
         reasoning_effort: str = "high",
         max_turns: int | None = None,
         max_parallel: int | None = None,
@@ -363,6 +364,7 @@ class Harness:
         self.worker = worker
         self.workspace = Path(workspace).expanduser().resolve()
         self.routing_policy = routing_policy or RoutingPolicy()
+        self.snapshot_factory = snapshot_factory
         self.store: GraphStore | None = None
         self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
         self.reasoning_effort = reasoning_effort
@@ -385,7 +387,7 @@ class Harness:
     def prepare_baseline(self) -> LocalSnapshotManager:
         """Capture the workspace graph and rollback point before an external or managed single worker."""
         state = self._resolve_state_dir()
-        snapshots = LocalSnapshotManager(self.workspace, state / "snapshots", exclude_paths=[state])
+        snapshots = self.snapshot_factory(self.workspace, state / "snapshots", exclude_paths=[state])
         if snapshots.snapshot_path("snap_001").exists() or (state / "state.json").exists():
             raise FileExistsError("Single workers require a fresh run directory")
         snapshots.workspace_graph = self._scan(state)
@@ -434,7 +436,7 @@ class Harness:
             baseline.rollback("snap_001")
             raise PermissionError("The read-only single worker changed files. Restored snap_001.")
         monitor.finish(receipt, changed)
-        if receipt.escalation:
+        if monitor.should_escalate:
             return await self.escalate_from_receipt(goal, receipt, baseline)
         if changed:
             baseline.snapshot("snap_002", strict=True)
@@ -479,7 +481,8 @@ class Harness:
     async def run(self, goal: str) -> RunResult:
         """Explicit graph execution always starts the full harness."""
         state = self._resolve_state_dir()
-        return await self._run_graph(goal, state, self._scan(state))
+        snapshots = self.snapshot_factory(self.workspace, state / "snapshots", exclude_paths=[state])
+        return await self._run_graph(goal, state, self._scan(state), snapshots)
 
     async def _run_graph(
         self, goal: str, state_dir: Path, ws_graph: dict[str, Any],

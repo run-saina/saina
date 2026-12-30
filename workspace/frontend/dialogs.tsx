@@ -10,6 +10,8 @@ import {
   Folder,
   FolderOpen,
   HelpCircle,
+  MessageSquare,
+  SquareTerminal,
   Plus,
   RefreshCw,
   Rows2,
@@ -22,6 +24,9 @@ import {
 } from 'lucide-react'
 import {
   useWorkspace,
+  clock,
+  terminalTab,
+  terminalTitle,
   errorText,
   ModalSpec,
   Model,
@@ -40,8 +45,9 @@ import {
 import { Spinner, ProviderMark } from './chat'
 
 const headers = {
+  'new-tab': 'New tab',
   settings: 'Session settings',
-  folder: 'Import folder',
+  folder: 'Working directory',
   rename: 'Rename session',
   search: 'Find a session',
   archive: 'Archived sessions',
@@ -191,6 +197,59 @@ function Options({ m }: { m: ModalSpec }) {
         </div>
       </>
     )
+  if (m.kind === 'new-tab') {
+    const shells = s.terminals?.filter((t) => t.backend === 'shell') ?? []
+    return (
+      <>
+        <div className="tab-choices">
+          <button
+            data-autofocus
+            disabled={wait}
+            onClick={() => safe(async () => {
+              close()
+              await create('center', m.pane)
+            })}
+          >
+            <span><MessageSquare /></span>
+            <strong>Chat</strong>
+            <small>Start a new conversation with Saina.</small>
+          </button>
+          <button
+            disabled={wait}
+            onClick={() => safe(async () => {
+              close()
+              await w.terminal(sid, 'shell', { pane: m.pane })
+            })}
+          >
+            <span><SquareTerminal /></span>
+            <strong>Terminal</strong>
+            <small>Open a Bash shell in the current folder.</small>
+          </button>
+        </div>
+        <div className="tab-location">
+          <Folder />
+          <span className="truncate" title={s.project || s.title}>{s.project || 'Session files · ' + s.title}</span>
+          {s.busy && <small>Read-only</small>}
+        </div>
+        {shells.length > 0 && (
+          <>
+            <h4>Session terminals</h4>
+            {shells.map((t) => (
+              <button key={t.id} className="setting" disabled={wait} onClick={() => {
+                close()
+                open(terminalTab(sid, t), 'center', m.pane)
+              }}>
+                <SquareTerminal />{terminalTitle(t)} · {clock(t.started)}
+                <span className="grow" />
+                <small>{t.exit === null ? (t.readonly ? 'Read-only' : 'Live') : 'Exited'}</small>
+                <ChevronRight />
+              </button>
+            ))}
+          </>
+        )}
+      </>
+    )
+  }
   if (m.kind === 'confirm')
     return (
       <>
@@ -251,7 +310,7 @@ function Options({ m }: { m: ModalSpec }) {
     return (
       <div className="shortcuts">
         {Object.entries({
-          'New session': 'Ctrl Shift O',
+          'New tab': 'Ctrl Shift O',
           'Find session': 'Ctrl K',
           'Split right': 'Ctrl \\',
           'Toggle sidebar': 'Ctrl B',
@@ -293,7 +352,8 @@ function Options({ m }: { m: ModalSpec }) {
             <button
               key={kind}
               onClick={() => {
-                open(makeTab(sid, kind), 'right', m.pane)
+                if (kind === 'workers') w.workers(sid, undefined, undefined, true)
+                else open(makeTab(sid, kind), 'right', m.pane)
                 close()
               }}
             >
@@ -420,6 +480,11 @@ function Options({ m }: { m: ModalSpec }) {
   return (
     <>
       <h4>{s.title}</h4>
+      <button className="setting" onClick={() => show({kind: 'folder', sid})}>
+        <FolderOpen />Working directory
+        <span className="truncate">{s.trusted ? 'Trusted host' : 'Isolated'} · {s.project?.split('/').pop() || 'Session files'}</span>
+        <ChevronRight />
+      </button>
       <div className="routing">
         {Object.entries(routeChoices).map(([key, label]) => {
           const option = s.routing?.[key]
@@ -498,7 +563,96 @@ function Options({ m }: { m: ModalSpec }) {
 }
 
 function Folders({ m }: { m: ModalSpec }) {
-  const { refresh, notify, show, create, details } = useWorkspace()
+  const { sessions, details, draft, edit, refresh, show, notify } = useWorkspace()
+  const s = sessions.find((x) => x.id === m.sid)!
+  const [host, mode] = useState(!!s.trusted)
+  const [path, go] = useState(s.project || '')
+  const [filter, search] = useState('')
+  const [error, fail] = useState('')
+  const [pending, wait] = useState(false)
+  const { data, error: issue } = useResource<{ dirs: string[]; parent: string; selectable: boolean }>(
+    host ? '/api/folders?host=1&path=' + encodeURIComponent(path) : '',
+  )
+  const choose = (name: string) => {
+    go(name)
+    search('')
+    fail('')
+  }
+  async function apply(project: string) {
+    wait(true)
+    try {
+      await request(base(m.sid) + '/workspace', { trusted: host, project })
+      if ((s.project || '') !== project && draft(m.sid).files.length) edit(m.sid, { files: [] })
+      await refresh()
+      show(null)
+      notify(project ? 'Opened ' + project : host ? 'Trusted host enabled.' : 'Using isolated session files.')
+    } catch (e) {
+      fail(errorText(e))
+    } finally {
+      wait(false)
+    }
+  }
+  const sessionButton = (
+    <button disabled={pending} onClick={() => apply('')}>
+      {host ? 'Use host with session files' : 'Use isolated session files'}
+    </button>
+  )
+  return (
+    <>
+      {s.canTrust && (
+        <div className="seg access-mode">
+          <button disabled={pending} className={host ? 'active' : ''} onClick={() => mode(true)}>Trusted host</button>
+          <button disabled={pending} className={!host ? 'active' : ''} onClick={() => mode(false)}>Isolated</button>
+        </div>
+      )}
+      {details[m.sid]?.folderError && <p className="alert">{details[m.sid].folderError}</p>}
+      {error && <p className="alert">{error}</p>}
+      {host ? (
+        <>
+          <p className="muted">Workers can read your home, use credentials and call external services. Edits and rollback affect the selected folder directly. Use trusted models and projects only.</p>
+          <div className="dialog-line folderpath">
+            <button className="icon" title="Parent" disabled={!path || pending} onClick={() => choose(data?.parent || '')}><ArrowLeft /></button>
+            <code>{path || 'Project locations'}</code>
+          </div>
+          <label className="searchbox">
+            <Search />
+            <input value={filter} placeholder="Filter folders" onChange={(e) => search(e.target.value)} />
+          </label>
+          <div className="options folderlist scroll">
+            {data?.dirs.filter((d) => (path ? d.split('/').pop()! : d).toLowerCase().includes(filter.toLowerCase())).map((d) => (
+              <button key={d} disabled={pending} onClick={() => choose(d)}>
+                <Folder /><span className="truncate">{path ? d.split('/').pop() : d}</span>
+                <span className="grow" /><ChevronRight />
+              </button>
+            ))}
+            {!data && !issue && <Spinner />}
+            {data && !data.dirs.length && <p className="muted">No subfolders.</p>}
+          </div>
+          {issue && <p className="alert">{issue}</p>}
+          <footer>
+            {sessionButton}
+            <button className="primary" disabled={pending || !data?.selectable} onClick={() => apply(path)}>
+              <FolderOpen />Open folder
+            </button>
+          </footer>
+        </>
+      ) : s.project || s.source || !details[m.sid]?.empty ? (
+        <>
+          <p className="muted">Return to this chat’s separate files and private home. The host project stays in place. Switching access does not erase chat history.</p>
+          <footer>{sessionButton}</footer>
+        </>
+      ) : (
+        <>
+          {s.trusted && <div className="options">{sessionButton}</div>}
+          <ImportCopy m={m} />
+        </>
+      )}
+    </>
+  )
+}
+
+function ImportCopy({ m }: { m: ModalSpec }) {
+  const { refresh, notify, show } = useWorkspace()
   const [path, set] = useState(''),
     [q, filter] = useState(''),
     [pending, wait] = useState(false),
@@ -514,8 +668,7 @@ function Folders({ m }: { m: ModalSpec }) {
   const copy = async () => {
     wait(true)
     try {
-      const id = details[m.sid]?.runs.length ? (await create()).id : m.sid
-      const copied = await request(base(id) + '/import', { path })
+      const copied = await request(base(m.sid) + '/import', { path })
       await refresh()
       show(null)
       notify('Copied ' + copied.count + ' files into this session.')
@@ -528,7 +681,8 @@ function Folders({ m }: { m: ModalSpec }) {
   return (
     <>
       <p className="muted">
-        Work on a separate copy from ~/Projects. Edits stay in the session. Select up to 512 MiB.
+        Copy up to 512 MiB from ~/Projects into this chat. Workers see the copy and have a separate home
+        directory. Host credentials and tools are not inherited.
       </p>
       <div className="dialog-line folderpath">
         <button

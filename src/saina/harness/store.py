@@ -560,7 +560,8 @@ class GraphStore:
         inbox = self.dir / "steer.jsonl"
         if not inbox.is_file():
             return 0
-        lines = inbox.read_text(encoding="utf-8", errors="replace").splitlines()
+        # A concurrent append may still be writing its last record.
+        lines = inbox.read_text(encoding="utf-8", errors="replace").split("\n")[:-1]
         applied = 0
         while self._steer_cursor < len(lines):
             raw = lines[self._steer_cursor].strip()
@@ -1129,8 +1130,10 @@ class GraphStore:
 
     def apply_steer(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
-            self.steer_log.append({"ts": utc_now(), **payload})
             op = payload.get("op")
+            if op == "user_message":
+                payload = {**payload, "step": self.turn + 1}
+            self.steer_log.append({"ts": utc_now(), **payload})
             if op == "add_condition" and payload.get("text"):
                 cid = self._next_id("c")
                 par = self._resolve_parent_id(payload.get("parent_id"), cid)

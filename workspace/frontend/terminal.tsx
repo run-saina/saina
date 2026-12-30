@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { protectedUrl } from './auth'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { Square } from 'lucide-react'
@@ -47,7 +48,7 @@ export default function NativeTerminal({ tab }: { tab: Tab }) {
     const ro = new ResizeObserver(resize)
     ro.observe(el)
     const connect = () => {
-      ws = new WebSocket('wss://' + location.host + base(tab.sid) + '/term/' + tab.target)
+      ws = new WebSocket('wss://' + location.host + protectedUrl(base(tab.sid) + '/term/' + tab.target))
       ws.binaryType = 'arraybuffer'
       ws.onopen = () => {
         if (!live) return
@@ -93,7 +94,7 @@ export default function NativeTerminal({ tab }: { tab: Tab }) {
     <div className="native-terminal">
       <div className="panel-title">
         <span className="dot" />
-        {names[term.backend]} · {status}
+        {term.backend === 'shell' ? 'Bash' : names[term.backend]} · {status}
         <small>{term.readonly ? 'Read-only' : 'Writable'}</small>
         <span className="grow" />
         <button
@@ -104,7 +105,7 @@ export default function NativeTerminal({ tab }: { tab: Tab }) {
                   kind: 'confirm',
                   sid: tab.sid,
                   title: 'End this terminal?',
-                  message: 'The CLI process will stop. Close the panel instead to keep the process running.',
+                  message: 'The process will stop. Close the tab to keep it running.',
                   confirm: stop,
                   label: 'End terminal',
                 })

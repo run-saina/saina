@@ -49,13 +49,17 @@ _C_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 _JS_IMPORT_RE = re.compile(r'''(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]''')
 
 
+def is_venv(folder: Path) -> bool:
+    return (folder.name.startswith(".venv") or folder.name.endswith("-venv")) and (folder / "pyvenv.cfg").is_file()
+
+
 def _walk_workspace(root: Path, exclude: Path | None = None) -> list[tuple[str, Path]]:
     out: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".git") and d != ".saina-runs" and Path(dirpath) / d != exclude)
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".git") and d != ".saina-runs" and Path(dirpath) / d != exclude and not is_venv(Path(dirpath) / d))
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
-            if p.suffix.lower() in IGNORE_EXTS:
+            if p.suffix.lower() in IGNORE_EXTS or p.is_symlink() or not p.is_file():
                 continue
             try:
                 rel = p.relative_to(root).as_posix()

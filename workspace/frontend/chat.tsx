@@ -1,5 +1,6 @@
 import React, { memo, useEffect, useRef, useState } from 'react'
 import {
+  Boxes,
   ArrowUp,
   ArrowDown,
   Plus,
@@ -10,7 +11,6 @@ import {
   ChevronRight,
   Network,
   FolderOpen,
-  Copy,
   ScanSearch,
   ListTree,
   Square,
@@ -20,20 +20,28 @@ import {
   FileCode2,
   CheckCircle2,
   CircleAlert,
+  GitCompare,
   TerminalSquare,
   Waypoints,
   SendHorizontal,
   RotateCcw,
   Cpu,
 } from 'lucide-react'
+import { CopyText } from './copy'
+import { Diff } from './diff'
+import { Patch } from './patch'
+import { protectedUrl } from './auth'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
   useWorkspace,
+  useResource,
   base,
   evidence,
+  explorerFileType,
   makeTab,
   Run,
+  stepLabel,
   clock,
   capital,
   names,
@@ -73,28 +81,6 @@ export function ProviderMark({ id }: { id: string }) {
       </svg>
     )
   return id === 'codex' ? <TerminalSquare size={16} className="codex-icon" /> : <Cpu size={16} />
-}
-export function CopyText({ text }: { text: string }) {
-  const [done, set] = useState(false)
-  const { notify } = useWorkspace()
-  return (
-    <button
-      className="icon"
-      aria-label="Copy"
-      title="Copy"
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(text)
-          set(true)
-          setTimeout(() => set(false), 1400)
-        } catch {
-          notify('Could not access your clipboard.')
-        }
-      }}
-    >
-      {done ? <Check /> : <Copy />}
-    </button>
-  )
 }
 function MessageLink({ sid, href, children }: { sid?: string; href?: string; children?: React.ReactNode }) {
   const { details, open } = useWorkspace()
@@ -240,9 +226,10 @@ function Constellation() {
 }
 
 function Progress({ sid, run }: { sid: string; run: Run }) {
-  const { open, graph, graphs, details } = useWorkspace()
-  const visible =
-    graphs[sid] && (graphs[sid].run ?? details[sid]?.runs.findLast((r) => r.graph)?.id) === run.id
+  const { graph, workers: inspectWorkers, inspectors, details } = useWorkspace()
+  const view = inspectors[sid]
+  const workerMode = view?.mode === 'workers'
+  const visible = view && view.mode !== 'browser' && (view.run ?? details[sid]?.runs.findLast((r) => r.graph || (workerMode && r.workers?.length))?.id) === run.id
   const [expanded, set] = useState(false)
   const busy = run.state === 'running'
   const workers = run.workers ?? []
@@ -260,24 +247,39 @@ function Progress({ sid, run }: { sid: string; run: Run }) {
           ) : (
             <CircleAlert />
           )}
-          <span>{run.phase}</span>
+          <span>{/^Planning\b/.test(run.phase) ? 'Deciding what to do next…' : run.phase}</span>
           {!busy && (
             <small>
               {run.route === 'single_worker'
                 ? '1 worker'
-                : steps.length + ' turns · ' + workers.length + ' workers'}
+                : steps.length + (steps.length === 1 ? ' step' : ' steps') + ' · ' +
+                  workers.length + (workers.length === 1 ? ' worker' : ' workers')}
             </small>
           )}
           {expanded ? <ChevronDown /> : <ChevronRight />}
         </button>
         {!!run.graph && (
           <button
-            className={'small ' + (visible ? 'on' : '')}
-            aria-pressed={!!visible}
+            className={'small ' + (visible && !workerMode ? 'on' : '')}
+            aria-pressed={!!visible && !workerMode}
+            aria-label="Graph"
+            title="Graph"
             onClick={() => graph(sid, run.id)}
           >
             <Network />
-            Graph
+            <span>Graph</span>
+          </button>
+        )}
+        {!!workers.length && (
+          <button
+            className={'small ' + (visible && workerMode ? 'on' : '')}
+            aria-label="Workers"
+            title="Workers"
+            aria-pressed={!!visible && workerMode}
+            onClick={() => inspectWorkers(sid, run.id)}
+          >
+            <Boxes />
+            <span>Workers</span>
           </button>
         )}
       </div>
@@ -296,7 +298,7 @@ function Progress({ sid, run }: { sid: string; run: Run }) {
       )}
       {expanded && run.finalSummary && (
         <details className="summary">
-          <summary>Planner summary</summary>
+          <summary>Summary</summary>
           <Markdown sid={sid} text={run.finalSummary} />
         </details>
       )}
@@ -304,7 +306,7 @@ function Progress({ sid, run }: { sid: string; run: Run }) {
         <div className="activity">
           {(expanded ? steps : steps.slice(-1)).map((step) => (
             <div className="step" key={step.turn}>
-              <small>Turn {step.turn}</small>
+              <small>{stepLabel(run, step.turn)}</small>
               {step.text}
             </div>
           ))}
@@ -312,17 +314,7 @@ function Progress({ sid, run }: { sid: string; run: Run }) {
             <button
               key={w.n}
               className="workerline"
-              onClick={() =>
-                open(
-                  makeTab(sid, 'trace', {
-                    run: run.id,
-                    worker: w.n,
-                    target: run.id + '-' + w.n,
-                    label: names[w.backend],
-                  }),
-                  'right',
-                )
-              }
+              onClick={() => inspectWorkers(sid, run.id, w.n)}
             >
               <ProviderMark id={w.backend} />
               <b>{names[w.backend]}</b>
@@ -357,7 +349,7 @@ function useStream(sid: string, run?: Run) {
   const id = run?.streaming && run.state === 'running' ? run.id : ''
   useEffect(() => {
     if (!id) return
-    const source = new EventSource(evidence(sid, id) + '/events')
+    const source = new EventSource(protectedUrl(evidence(sid, id) + '/events'))
     const current = { id, message: '', answer: '' }
     let frame = 0
     source.onmessage = (event) => {
@@ -382,7 +374,7 @@ function useStream(sid: string, run?: Run) {
   return state?.id === id ? state : null
 }
 function Messages({ sid, runs }: { sid: string; runs: Run[] }) {
-  const { open, edit, focus } = useWorkspace()
+  const { open, edit, focus, draft } = useWorkspace()
   const ref = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const [bottom, setBottom] = useState(true)
@@ -394,7 +386,7 @@ function Messages({ sid, runs }: { sid: string; runs: Run[] }) {
   }, [last?.id])
   useEffect(() => {
     if (follow.current && ref.current) ref.current.scrollTop = ref.current.scrollHeight
-  }, [last?.updated, last?.answer, last?.id, last?.phase, last?.workers?.length, stream])
+  }, [last?.updated, last?.answer, last?.id, last?.phase, last?.workers?.length, last?.messages?.length, stream])
   return (
     <div className="messages-wrap">
       <div
@@ -425,6 +417,7 @@ function Messages({ sid, runs }: { sid: string; runs: Run[] }) {
               <div className="sender">
                 <Mark size={19} />
                 Saina<span>{short(run.selection)}</span>
+                {run.deepWork && <span className="mode-label">Deep work</span>}
                 <time>{clock(run.created)}</time>
               </div>
               {run.note && <p className="note">{run.note}</p>}
@@ -437,18 +430,31 @@ function Messages({ sid, runs }: { sid: string; runs: Run[] }) {
                 !!run.workers?.length ||
                 (run.state === 'running' && !(run.id === stream?.id && stream.message)) ||
                 run.state === 'stopped') && <Progress sid={sid} run={run} />}
+              {run.messages?.map((message) => (
+                <div key={message.id} className="user-message follow-up">
+                  <div>{message.text}</div>
+                  <small>
+                    {message.step != null ? 'Included in step ' + message.step
+                      : run.state === 'running' ? 'Queued for the next step' : (
+                        <>
+                          Not delivered
+                          <button className="small" onClick={() => {
+                            edit(sid, {text: [draft(sid).text, message.text].filter(Boolean).join('\n\n')})
+                            focus(sid)
+                          }}>Restore to draft</button>
+                        </>
+                      )}
+                  </small>
+                </div>
+              ))}
               {run.id === stream?.id && stream.answer && !run.answer && (
                 <div className="streaming">
                   <Markdown sid={sid} text={stream.answer} />
                 </div>
               )}
-              {run.answer && (
-                <>
-                  <Markdown sid={sid} text={run.answer} />
-                  <div className="after-message">
-                    <CopyText text={run.answer} />
-                  </div>
-                </>
+              {run.answer && <Markdown sid={sid} text={run.answer} />}
+              {(run.answer || (run.state !== 'running' && !!run.changes?.length)) && (
+                <ResponseActions sid={sid} run={run} />
               )}
               {run.error && (
                 <div className="alert">
@@ -515,8 +521,58 @@ function SelectModel({ sid, model }: { sid: string; model?: Model }) {
   )
 }
 
+export function Changes({ sid, run }: { sid: string; run: Run }) {
+  const { graph } = useWorkspace()
+  const [choice, set] = useState('')
+  const receipts = run.changes ?? []
+  const id = choice || receipts.at(-1)?.id
+  const { data, error } = useResource<Patch>(
+    id ? evidence(sid, run.id) + '/diff?id=' + encodeURIComponent(id) : '',
+  )
+  if (!id)
+    return (
+      <Empty title="No changes recorded" icon={<GitCompare />}>
+        Changes will appear when a worker edits files.
+      </Empty>
+    )
+  return (
+    <div className="changes scroll">
+      {id !== 'single' && (
+        <div className="dialog-line">
+          <select aria-label="Write revision" value={id} onChange={(e) => set(e.target.value)}>
+            {receipts.map((r) => (
+              <option value={r.id} key={r.id}>Revision {r.revision} · {r.id}</option>
+            ))}
+          </select>
+          <button className="small" onClick={() => graph(sid, run.id, id, true)}>
+            <Network /> Evidence
+          </button>
+        </div>
+      )}
+      {error ? <p className="alert">{error}</p> : !data ? <Spinner /> : <Diff key={id} data={data} />}
+    </div>
+  )
+}
+
+function ResponseActions({ sid, run }: { sid: string; run: Run }) {
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <>
+      <div className="after-message">
+        {run.answer && <CopyText text={run.answer} />}
+        {!!run.changes?.length && (
+          <button className="small" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            <GitCompare /> {expanded ? 'Hide diff' : 'View diff'}
+          </button>
+        )}
+      </div>
+      {expanded && <Changes sid={sid} run={run} />}
+    </>
+  )
+}
+
 export function Chat({ session: s }: { session: Session }) {
-  const { details, draft, edit, model, notify, refresh, show, open, online, focus, mobile } = useWorkspace(),
+  const { details, sessions, draft, edit, model, notify, refresh, show, online, focus, mobile, setMeta } = useWorkspace(),
     sid = s.id
   const data = details[sid],
     runs = data?.runs ?? [],
@@ -525,11 +581,12 @@ export function Chat({ session: s }: { session: Session }) {
     selected = model(sid)
   const filesRef = useRef<HTMLInputElement>(null),
     input = useRef<HTMLTextAreaElement>(null)
+  const [switching, setSwitching] = useState(false)
   const [pending, setPending] = useState(false),
     [uploading, upload] = useState(false),
-    [hovering, hover] = useState(false)
+    [hovering, hover] = useState('')
   const busy = s.busy || last?.state === 'running'
-  const steer = !!(busy && last?.graph && !last.outcome)
+  const queue = !!(busy && last && s.phase !== 'Copying files')
   const empty = !runs.length
   useEffect(() => {
     const el = input.current
@@ -560,19 +617,29 @@ export function Chat({ session: s }: { session: Session }) {
       focus(sid)
     }
   }
+  async function toggleDeepWork() {
+    setSwitching(true)
+    try {
+      await setMeta(sid, { deepWork: !s.deepWork })
+      if (!mobile) focus(sid)
+    } catch (e) {
+      notify(errorText(e))
+    } finally {
+      setSwitching(false)
+    }
+  }
   async function send() {
-    if (!d.text.trim() || pending || uploading || !online || (!selected && !steer) || (busy && !steer)) return
+    if (!d.text.trim() || switching || pending || uploading || !online || (!selected && !queue) || (busy && !queue)) return
     setPending(true)
     try {
-      if (steer) await request(base(sid) + '/steer', { run: last!.id, op: 'add_condition', text: d.text })
-      else
-        await request(base(sid) + '/message', {
-          text: d.text,
-          attachments: d.files,
-          model: selected,
-          planner: s.routing?.planner,
-          workers: s.routing ?? {},
-        })
+      await request(base(sid) + '/message', {
+        text: d.text,
+        deepWork: !!s.deepWork,
+        attachments: d.files,
+        model: selected ?? last?.selection,
+        planner: s.routing?.planner,
+        workers: s.routing ?? {},
+      })
       edit(sid, { text: '', files: [] })
       await refresh()
       if (!mobile) focus(sid)
@@ -594,8 +661,11 @@ export function Chat({ session: s }: { session: Session }) {
     edit(sid, { text })
     focus(sid)
   }
-  const importFolder = () =>
-    s.source || runs.length ? open(makeTab(sid, 'files'), 'right') : show({ kind: 'folder', sid })
+  const label = data?.folderError ? 'Choose another folder' : s.project
+    ? 'Host · ' + s.project.split('/').pop()
+    : s.trusted ? 'Host · ' + (s.source ? 'Session copy' : 'Choose folder')
+    : s.source ? 'Isolated · ' + s.source.split('/').pop() + ' copy'
+    : data?.empty ? 'Isolated · Import folder' : 'Isolated · Session files'
   if (!data)
     return (
       <div className="center">
@@ -606,21 +676,37 @@ export function Chat({ session: s }: { session: Session }) {
     <div
       className={'chat ' + (empty ? 'blank' : 'started')}
       onDrop={(e) => {
-        hover(false)
-        if (e.dataTransfer.files.length) {
+        hover('')
+        if (e.dataTransfer.types.includes(explorerFileType)) {
+          e.preventDefault()
+          e.stopPropagation()
+          if (pending || uploading) return
+          const ref = e.dataTransfer.getData(explorerFileType)
+          const split = ref.indexOf(':')
+          const source = sessions.find((session) => session.id === ref.slice(0, split))
+          const path = ref.slice(split + 1)
+          if (!source || !path || (source.id !== sid && (!s.project || source.project !== s.project))) {
+            notify('Drop the file into a chat using the same working folder.')
+            return
+          }
+          if (!d.files.includes(path)) edit(sid, { files: [...d.files, path] })
+          focus(sid)
+        } else if (e.dataTransfer.files.length) {
           e.preventDefault()
           e.stopPropagation()
           attach([...e.dataTransfer.files])
         }
       }}
       onDragOver={(e) => {
-        if (e.dataTransfer.types.includes('Files')) {
+        const reference = e.dataTransfer.types.includes(explorerFileType)
+        if (reference || e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
-          hover(true)
+          if (reference) e.dataTransfer.dropEffect = 'copy'
+          hover(reference ? 'Drop to reference this file' : 'Drop files to attach')
         }
       }}
       onDragLeave={(e) => {
-        if (!e.currentTarget.contains(e.relatedTarget as Node)) hover(false)
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) hover('')
       }}
     >
       {!empty && <Messages sid={sid} runs={runs} />}
@@ -631,6 +717,12 @@ export function Chat({ session: s }: { session: Session }) {
             <h1>What are we working on?</h1>
           </div>
         )}
+        {s.writableTerminal && (
+          <div className="terminal-warning" role="status">
+            <CircleAlert aria-hidden="true" />
+            Writable terminal open. Avoid editing the same files during a task. Rollback can undo terminal edits.
+          </div>
+        )}
         <div className="composer">
           {(d.files.length > 0 || uploading) && (
             <div className="attachments">
@@ -638,7 +730,8 @@ export function Chat({ session: s }: { session: Session }) {
                 <button
                   key={f}
                   className="chip"
-                  title="Detach from message"
+                  title={'Remove ' + f + ' from message'}
+                  aria-label={'Remove ' + f + ' from message'}
                   onClick={() => edit(sid, { files: d.files.filter((n) => n !== f) })}
                 >
                   <FileText />
@@ -657,11 +750,11 @@ export function Chat({ session: s }: { session: Session }) {
             rows={1}
             aria-label="Message Saina"
             placeholder={
-              steer
-                ? 'Add a constraint for the next planner turn…'
+              queue
+                ? 'Add a message for the next step…'
                 : busy
                   ? 'Draft your next message…'
-                  : 'Ask Saina anything…'
+                  : s.deepWork ? 'Describe the goal for Deep work…' : 'Ask Saina anything…'
             }
             onChange={(e) => edit(sid, { text: e.target.value })}
             onPaste={(e) => {
@@ -704,39 +797,52 @@ export function Chat({ session: s }: { session: Session }) {
             </button>
             <i className="divider" />
             <SelectModel sid={sid} model={selected} />
+            <button
+              className="deep-work"
+              aria-label="Deep work"
+              aria-pressed={!!s.deepWork}
+              title={busy ? 'Change modes after this task finishes' : s.deepWork
+                ? 'Deep work mode is on. Switch to regular chat.'
+                : 'Enable Deep work for multi-step planning, execution and verification.'}
+              disabled={!!busy || switching || pending || !online}
+              onClick={toggleDeepWork}
+            >
+              {switching ? <Spinner /> : <Waypoints />}
+              <span>Deep work</span>
+            </button>
             <div className="grow" />
-            {busy && last && (
+            {queue && last && (
               <button className="send stop" title="Stop run" aria-label="Stop run" onClick={stop}>
                 <Square fill="currentColor" />
               </button>
             )}
-            {(!busy || (steer && d.text.trim())) && (
+            {(!busy || (queue && d.text.trim())) && (
               <button
                 className="send"
-                aria-label={steer ? 'Send constraint' : 'Send message'}
-                title={steer ? 'Queue constraint' : 'Send message'}
-                disabled={pending || uploading || !d.text.trim() || !online || (!selected && !steer)}
+                aria-label={queue ? 'Queue message' : 'Send message'}
+                title={queue ? 'Queue message' : 'Send message'}
+                disabled={switching || pending || uploading || !d.text.trim() || !online || (!selected && !queue)}
                 onClick={send}
               >
-                {pending ? <Spinner /> : steer ? <SendHorizontal /> : <ArrowUp />}
+                {pending ? <Spinner /> : queue ? <SendHorizontal /> : <ArrowUp />}
               </button>
             )}
           </div>
         </div>
         <div className="contextline">
-          <button onClick={importFolder} title={s.source ? 'Session copy of ' + s.source : data.path}>
+          <button
+            className={s.trusted ? 'host-label' : ''}
+            aria-label={'Working directory · ' + label}
+            onClick={() => show({ kind: 'folder', sid })}
+            disabled={!!busy || pending || uploading}
+            title={data.folderError || (s.trusted ? 'Trusted host · ' : 'Isolated · ') + data.path}
+          >
             <FolderOpen />
-            {s.source ? (
-              <span className="truncate">{s.source.split('/').pop()} · copy</span>
-            ) : empty ? (
-              'Import folder'
-            ) : (
-              'Session files'
-            )}
+            <span className="truncate">{label}</span>
           </button>
           <div className="grow" />
           {busy ? (
-            <span>{steer ? 'Steer the next turn' : 'Working in background'}</span>
+            <span>{queue ? 'Send to queue for the next step' : 'Copying files…'}</span>
           ) : (
             <span className="keytip">
               <kbd>↵</kbd> Send <kbd>⇧ ↵</kbd> New line
@@ -765,7 +871,7 @@ export function Chat({ session: s }: { session: Session }) {
       {hovering && (
         <div className="upload-overlay">
           <Paperclip />
-          Drop files to attach
+          {hovering}
         </div>
       )}
     </div>

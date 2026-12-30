@@ -17,6 +17,12 @@ from .isolation import invocation
 
 
 def issue(name, reason):
+    data = reason.get("data") if isinstance(reason, dict) else None
+    if isinstance(data, dict) and data.get("input_error_code") == "input_too_large":
+        actual, limit = data.get("actual_chars"), data.get("max_chars")
+        if type(actual) is int and type(limit) is int:
+            return Problem(f"{name} rejected {actual:,} characters. The input limit is {limit:,} characters.")
+        return Problem(f"{name} rejected the input because it was too large.")
     text = str(reason).lower()
     for pattern, description in [
         (
@@ -25,7 +31,7 @@ def issue(name, reason):
         ),
         (r"login|logged.in|auth|401|sign.in|token.expired", "check login on the server"),
         (
-            r"too.long|too.many.tokens|context.length|context.window",
+            r"too.long|too.many.tokens|context.length|context.window|input_too_large|exceeds the maximum length",
             "the conversation exceeds the model context",
         ),
         (
@@ -36,7 +42,7 @@ def issue(name, reason):
     ]:
         if re.search(pattern, text):
             return Problem(f"{name} · {description}.")
-    return Problem(f"{name} could not finish. Check the CLI login and model selection.")
+    return Problem(f"{name} could not finish. The provider did not return a recognized error.")
 
 
 def image_parts(paths):
@@ -60,23 +66,28 @@ class Output:
     complete: bool = False
     exit: int = 0
     starts: dict = field(default_factory=dict)
+    tool_number: int = 0
+    command_results: list = field(default_factory=list)
     monitor: object | None = None
     error: str = ""
 
     def start(self, key, tool, detail, executable, emit):
         label = f"{tool}({detail})"
-        self.starts[key] = (label, executable)
+        self.tool_number += 1
+        self.starts[key] = (label, executable, self.tool_number)
         emit("command", label)
 
     def end(self, key, value, ok, emit):
         if key not in self.starts:
             return
-        label, executable = self.starts.pop(key)
+        label, executable, number = self.starts.pop(key)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         self.logs.append(f"[{'OK' if ok else 'ERR'}] {label}\n{text}")
         if executable:
             self.commands += 1
             self.successes += int(ok)
+            # Use the invocation number, since parallel tool calls can finish out of order.
+            self.command_results.append({"tool_call": number, "ok": bool(ok)})
         emit("output" if ok else "failure", text)
         if self.monitor:
             output = text
@@ -178,7 +189,7 @@ class Output:
                     emit("message", self.text)
 
 
-def cli_request(spec, prompt, *, worker, write, resume, images):
+def cli_request(spec, prompt, *, worker, write, resume, images, read_receipt=False):
     target, effort, k = spec["target"], spec["effort"], spec["backend"]
     if k == "codex":
         args = [
@@ -209,6 +220,8 @@ def cli_request(spec, prompt, *, worker, write, resume, images):
         return args, prompt.encode()
     if k == "claude":
         tools = "Read,Glob,Grep,Bash" + (",Write,Edit" if write else "") if worker else ""
+        if read_receipt:
+            tools = "Read"
         args = [
             *CLAUDE,
             "--model",
@@ -236,6 +249,8 @@ def cli_request(spec, prompt, *, worker, write, resume, images):
         data = {"type": "user", "message": {"role": "user", "content": content}}
     else:
         allow = (["read_file(*)", "command(*)"] + (["write_file(*)"] if write else [])) if worker else []
+        if read_receipt:
+            allow = ["read_file(*)"]
         deny = ["mcp(*)"] + ([] if write else ["write_file(*)"]) + ([] if worker else ["command(*)"])
         settings = {"permissions": {"allow": allow, "deny": deny}, "allowNonWorkspaceAccess": worker}
         args = [*AGY, "--model", target, "--settings", json.dumps(settings)]
@@ -338,17 +353,26 @@ async def generate(
     emit=lambda *_: None,
     stream_reply=False,
     monitor=None,
+    trusted=False,
+    receipt=None,
+    browser=None,
 ):
     k = spec["backend"]
     if k not in NAMES:
         return await compatible(spec, system, prompt, images, emit)
     text = f"{system}\n\n{prompt}" if system else prompt
     if stream_reply and k == "codex":
-        return await codex_reply(spec, text, home, scratch, files, images, emit)
-    args, data = cli_request(spec, text, worker=worker, write=write, resume=resume, images=images)
+        return await codex_reply(spec, text, home, scratch, files, images, emit, receipt)
+    args, data = cli_request(
+        spec, text, worker=worker, write=write, resume=resume, images=images, read_receipt=receipt is not None
+    )
     if stream_reply and k == "claude":
         args += ["--include-partial-messages"]
-    command = invocation(k, args, home, scratch, files, write=write, baseline=baseline, monitor=monitor)
+    command = invocation(
+        k, args, home, scratch, files, write=write, baseline=baseline,
+        monitor=monitor if monitor and monitor.policy.auto_escalate else None, trusted=trusted,
+        receipt=receipt, browser=browser if worker else None,
+    )
     result = Output(monitor=monitor)
     p = await asyncio.create_subprocess_exec(*command, stdin=-1, stdout=-1, stderr=-1, limit=64 * 1024 * 1024)
     errors = asyncio.create_task(p.stderr.read())
@@ -376,7 +400,7 @@ async def generate(
                 result.parse(k, obj, emit)
                 # Stop at the completed tool boundary. Never hand off a workspace
                 # while another command in this batch is still writing.
-                if monitor and monitor.escalation and not result.starts:
+                if monitor and monitor.should_escalate and not result.starts:
                     result.text = (
                         monitor.escalation.get("findings") or result.text or monitor.escalation["reason"]
                     )
@@ -400,7 +424,7 @@ async def generate(
             errors.cancel()
 
 
-async def codex_reply(spec, text, home, scratch, files, images, emit):
+async def codex_reply(spec, text, home, scratch, files, images, emit, receipt=None):
     """Codex exec exposes completed items. App Server also emits public text deltas."""
     cmd = invocation(
         "codex",
@@ -408,6 +432,7 @@ async def codex_reply(spec, text, home, scratch, files, images, emit):
         home,
         scratch,
         files,
+        receipt=receipt,
     )
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdin=-1, stdout=-1, stderr=asyncio.subprocess.DEVNULL, limit=64 * 1024 * 1024

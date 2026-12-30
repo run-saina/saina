@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .packets import user_updates
 from .store import GraphStore
 from .types import ModelAdapter
 
@@ -154,7 +155,7 @@ def format_planner_input(
         "",
         hdr,
         "",
-        "CURRENT WORKGRAPH STATE (JSON):",
+        user_updates(graph) + "CURRENT WORKGRAPH STATE (JSON):",
         json.dumps(
             {
                 "conditions": graph["conditions"],
