@@ -235,10 +235,11 @@ def test_packet_compiler_rules_and_zero_leakage_and_no_silo_naming(tmp_path: Pat
     )
     assert "INPUT-SCHEMA & PARAMETER COVERAGE" in ro
 
-    # Zero "silo" in Python SDK modules, and zero benchmark/task leakage across src/saina/harness/
+    # Zero "silo" in Python SDK modules, and zero benchmark/task/domain/OS-tmp leakage across src/saina/harness/
     harness_dir = Path(__file__).resolve().parents[1] / "src" / "saina" / "harness"
     leakage_re = re.compile(
-        r"session[-_]window|gc\.py|mvcc|lsm|sourcemap|flight[-_]dispatch|diaphragm|conveyance|IfcBuilding|CRAH|harbor",
+        r"session[-_]window|gc\.py|mvcc|lsm|sourcemap|flight[-_]dispatch|diaphragm|conveyance|IfcBuilding|CRAH|harbor"
+        r"|basis-of-design|hard-gate|drawing/CAD|/tmp/intake_|\bRFI\b|addendum",
         re.I,
     )
     for py_file in sorted(harness_dir.glob("*.py")):
