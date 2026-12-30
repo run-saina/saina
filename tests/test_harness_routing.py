@@ -219,3 +219,14 @@ def test_read_only_tool_result(harness: Harness) -> None:
     assert monitor.escalation["findings"] == "Conflict"
     assert monitor.escalation["open_questions"] == ["Which spec?"]
     assert not (monitor.inbox / "request.json").exists()
+
+
+def test_replacement_link_cannot_escape_handoff(harness: Harness, tmp_path: Path) -> None:
+    baseline = harness.prepare_baseline()
+    external = tmp_path / "external.py"
+    external.write_text("unrelated content")
+    replaced = harness.workspace / "types.py"
+    replaced.unlink()
+    replaced.symlink_to(external)
+    assert "types.py" in baseline.changed_since_baseline()
+    assert "unrelated content" not in baseline.code_diff("snap_001", ["types.py"])

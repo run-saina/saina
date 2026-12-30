@@ -165,6 +165,10 @@ class LocalSnapshotManager:
             members = {m.name: m for m in tf.getmembers()}
             for rel in changed_files:
                 p = self.workspace / rel
+                # A previously tracked regular file can have become a symlink
+                # inside a worker namespace. Never follow it from the host.
+                if p.is_symlink() or not p.resolve().is_relative_to(self.workspace):
+                    continue
                 deleted = not p.exists() and rel in members
                 if not deleted and (not p.is_file() or (max_file_bytes is not None and p.stat().st_size > max_file_bytes)):
                     continue
