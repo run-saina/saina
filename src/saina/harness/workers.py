@@ -339,34 +339,73 @@ class PiWorker:
         session_dir.mkdir(parents=True, exist_ok=True)
 
         thinking = str(action.get("thinking") or "low")
-        cmd = [exe, "--print", "--mode", "json", "--session-dir", str(session_dir)]
-        if use_continue and self.has_session(worker_id):
-            cmd.append("--continue")
-        if self.provider:
-            cmd.extend(["--provider", self.provider])
-        if self.model:
-            cmd.extend(["--model", self.model])
-        cmd.extend(["--thinking", thinking])
-        if self.system_prompt:
-            cmd.extend(["--append-system-prompt", self.system_prompt])
-        cmd.extend(self.extra_args)
-
         proc_env = {**os.environ, **self.env}
-        t0 = time.perf_counter()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(workspace),
-            env=proc_env,
-        )
-        stdout_b, _stderr_b = await proc.communicate(input=packet.encode("utf-8"))
-        elapsed_s = round(time.perf_counter() - t0, 2)
-        rc_int = int(proc.returncode or 0)
 
+        async def _invoke_pi(prompt_bytes: bytes, *, resume: bool) -> tuple[int, bytes, float]:
+            cmd = [exe, "--print", "--mode", "json", "--session-dir", str(session_dir)]
+            if resume:
+                cmd.append("--continue")
+            if self.provider:
+                cmd.extend(["--provider", self.provider])
+            if self.model:
+                cmd.extend(["--model", self.model])
+            cmd.extend(["--thinking", thinking])
+            if self.system_prompt:
+                cmd.extend(["--append-system-prompt", self.system_prompt])
+            cmd.extend(self.extra_args)
+
+            t0 = time.perf_counter()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(workspace),
+                env=proc_env,
+            )
+            out_b, _err_b = await proc.communicate(input=prompt_bytes)
+            return int(proc.returncode or 0), out_b, time.perf_counter() - t0
+
+        rc_int, stdout_b, dur_s = await _invoke_pi(
+            packet.encode("utf-8"),
+            resume=bool(use_continue and self.has_session(worker_id)),
+        )
         parsed = parse_pi_session_jsonl(session_dir, self._line_counts.get(worker_id, {}))
         self._line_counts[worker_id] = parsed["new_line_counts"]
+
+        # Automatic 1-shot recovery when a worker ran tools cleanly (rc=0) but ended without emitting text
+        if (
+            rc_int == 0
+            and not bool(parsed.get("last_asst_had_tools"))
+            and int(parsed.get("tool_calls") or 0) > 0
+            and str(parsed.get("final_text") or "") == "(no assistant summary)"
+        ):
+            nudge = (
+                "You completed your tool calls without emitting a final text summary. "
+                "Write your complete, self-contained final summary now based on what you already inspected — "
+                "do NOT run any additional tool calls."
+            )
+            n_rc, n_out, n_dur = await _invoke_pi(nudge.encode("utf-8"), resume=True)
+            dur_s += n_dur
+            n_parsed = parse_pi_session_jsonl(session_dir, self._line_counts.get(worker_id, {}))
+            self._line_counts[worker_id] = n_parsed["new_line_counts"]
+            if n_rc == 0 and str(n_parsed.get("final_text") or "") != "(no assistant summary)":
+                parsed["final_text"] = n_parsed["final_text"]
+                parsed["last_asst_had_tools"] = n_parsed["last_asst_had_tools"]
+            elif n_out and not stdout_b:
+                stdout_b = n_out
+            parsed["cost_usd"] = round(float(parsed["cost_usd"]) + float(n_parsed["cost_usd"]), 6)
+            parsed["input_tokens"] = int(parsed["input_tokens"]) + int(n_parsed["input_tokens"])
+            parsed["cache_tokens"] = int(parsed["cache_tokens"]) + int(n_parsed["cache_tokens"])
+            parsed["output_tokens"] = int(parsed["output_tokens"]) + int(n_parsed["output_tokens"])
+            parsed["tool_calls"] = int(parsed["tool_calls"]) + int(n_parsed["tool_calls"])
+            if n_parsed.get("tool_receipts") and not str(n_parsed["tool_receipts"]).startswith("(no tool"):
+                parsed["tool_receipts"] = str(parsed["tool_receipts"]) + "\n\n" + str(n_parsed["tool_receipts"])
+
+        elapsed_s = round(dur_s, 2)
+        final_text = str(parsed["final_text"])
+        if final_text == "(no assistant summary)" and stdout_b:
+            final_text = stdout_b.decode("utf-8", "replace").strip()[-4000:] or final_text
 
         if rc_int == 124:
             complete, stop_reason, timed_out = False, "timed_out", True
@@ -374,6 +413,8 @@ class PiWorker:
             complete, stop_reason, timed_out = False, f"exit_{rc_int}", False
         elif bool(parsed.get("last_asst_had_tools")):
             complete, stop_reason, timed_out = False, "stopped_mid_tool", False
+        elif int(parsed.get("tool_calls") or 0) > 0 and final_text == "(no assistant summary)":
+            complete, stop_reason, timed_out = False, "empty_summary", False
         else:
             complete, stop_reason, timed_out = True, "completed", False
 
@@ -381,9 +422,6 @@ class PiWorker:
         cache_tok = int(parsed["cache_tokens"])
         kv_pct = round(100.0 * cache_tok / in_tok, 1) if in_tok > 0 else 0.0
         tool_receipts = str(parsed["tool_receipts"])
-        final_text = str(parsed["final_text"])
-        if final_text == "(no assistant summary)" and stdout_b:
-            final_text = stdout_b.decode("utf-8", "replace").strip()[-4000:] or final_text
 
         return Receipt(
             action_id=str(action["id"]),
