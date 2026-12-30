@@ -718,3 +718,53 @@ def test_pi_worker_empty_summary_recovery_and_guard(tmp_path: Path) -> None:
     assert r_empty.complete is False
     assert r_empty.stop_reason == "empty_summary"
     assert r_empty.summary == "(no assistant summary)"
+
+
+def test_downgrade_conflict_guards(tmp_path: Path) -> None:
+    store = GraphStore(tmp_path / "state", "Enforce spec strictly")
+    store.apply_patch(
+        {
+            "add_conditions": [{"id": "c1", "text": "Output matches spec", "parent_id": "g1"}],
+            "add_conflicts": [{"id": "x1", "parent_id": "c1", "kind": "spec_violation", "statement": "Speculative probe conflict"}],
+            "outcome": "run_frontier",
+        }
+    )
+
+    # 1. Cannot downgrade x1 on the SAME turn as finish()
+    bv1 = store.add_receipt(
+        Receipt(action_id="a1", worker_id="w1", tool_scope="blind_verify", complete=True, tool_calls=2, summary="c1 ok")
+    )
+    blk1 = store.apply_patch(
+        {
+            "update_conditions": [{"id": "c1", "status": "satisfied", "evidence_receipt_ids": [bv1["id"]]}],
+            "downgrade_conflict_ids": ["x1"],
+            "outcome": "finish",
+        }
+    )
+    assert blk1["effective_outcome"] == "blocked_finish"
+    assert store.conflicts["x1"].kind == "spec_violation"
+
+    # 2. Cannot downgrade a conflict raised by a current-revision blind_verify receipt even on run_frontier
+    store.apply_patch(
+        {
+            "add_conflicts": [
+                {
+                    "id": "x2",
+                    "parent_id": "c1",
+                    "kind": "spec_violation",
+                    "statement": "Caught by blind_verify",
+                    "receipt_ids": [bv1["id"]],
+                }
+            ],
+            "outcome": "run_frontier",
+        }
+    )
+    blk2 = store.apply_patch({"downgrade_conflict_ids": ["x2"], "outcome": "run_frontier"})
+    assert blk2["ok"] is False
+    assert store.conflicts["x2"].kind == "spec_violation"
+
+    # 3. Downgrading a non-blind-verify conflict on a non-finish turn succeeds and is logged loudly
+    ok_dg = store.apply_patch({"downgrade_conflict_ids": ["x1"], "outcome": "run_frontier"})
+    assert ok_dg["ok"] is True
+    assert store.conflicts["x1"].kind == "advisory"
+    assert len(store.to_dict()["conflicts_downgraded_by_planner"]) == 1

@@ -49,10 +49,10 @@ _C_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 _JS_IMPORT_RE = re.compile(r'''(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]''')
 
 
-def _walk_workspace(root: Path) -> list[tuple[str, Path]]:
+def _walk_workspace(root: Path, exclude: Path | None = None) -> list[tuple[str, Path]]:
     out: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".git"))
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".git") and d != ".saina-runs" and Path(dirpath) / d != exclude)
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
             if p.suffix.lower() in IGNORE_EXTS:
@@ -190,10 +190,22 @@ def _resolve_path_hint(src_rel: str, ref: str, all_files_set: set[str], by_basen
     return None
 
 
-def scan_workspace(root: Path | str, *, max_file_bytes: int = 512_000) -> dict[str, Any]:
+def blast_radius(changed: set[str], links: list[dict[str, Any]], *, include_changed: bool = False) -> list[str]:
+    """Direct workspace dependents shared by the graph inspector and execution router."""
+    impacted: set[str] = set()
+    for link in links:
+        src, dst, relation = link["from"], link["to"], link["relation"]
+        if relation in ("imports", "includes", "depends_on", "derived_from", "references") and dst in changed:
+            impacted.add(src)
+        if relation in ("governs", "generates") and src in changed:
+            impacted.add(dst)
+    return sorted(impacted if include_changed else impacted - changed)
+
+
+def scan_workspace(root: Path | str, *, max_file_bytes: int = 512_000, exclude: Path | None = None) -> dict[str, Any]:
     """Deterministically build file inventory, dependency links, and Python AST call-stack graph."""
     root_path = Path(root).expanduser().resolve()
-    entries = _walk_workspace(root_path)
+    entries = _walk_workspace(root_path, exclude)
     rel_files = [rel for rel, _ in entries]
     all_files_set = set(rel_files)
     by_basename: dict[str, list[str]] = {}
@@ -277,7 +289,7 @@ def scan_workspace(root: Path | str, *, max_file_bytes: int = 512_000) -> dict[s
         cands = sym_index.get(callee_short) or []
         if not cands:
             continue
-        imported_files = {l["to"] for l in file_links if l["from"] == caller_file and l["relation"] == "imports"}
+        imported_files = {link["to"] for link in file_links if link["from"] == caller_file and link["relation"] == "imports"}
         same_file = [c for c in cands if c.startswith(caller_file + ":")]
         imp_match = [c for c in cands if c.split(":", 1)[0] in imported_files]
         resolved = same_file or imp_match or (cands if len(cands) == 1 else [])

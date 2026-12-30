@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any
 
+from .scanner import blast_radius
 from .types import (
     ActionNode,
     ConditionNode,
@@ -45,6 +46,7 @@ class GraphStore:
         *,
         workspace_tree: str = "",
         workspace_graph: dict[str, Any] | None = None,
+        seed_receipts: list[Receipt] | None = None,
     ) -> None:
         self.dir = Path(state_dir).expanduser().resolve()
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -76,6 +78,7 @@ class GraphStore:
         self.diff_hashes: list[dict[str, Any]] = []
         self.verify_cycle_history: list[dict[str, Any]] = []
         self.conflicts_added_post_write: int = 0
+        self.conflicts_downgraded_by_planner: list[dict[str, Any]] = []
 
         # Separate Workspace Artifact & Call-Stack Graph layer (built deterministically at t=0)
         wg = workspace_graph or {}
@@ -95,7 +98,18 @@ class GraphStore:
         self.call_edges: list[dict[str, str]] = list(wg.get("call_edges") or [])
         self.uncalled_public_symbols: list[str] = list(wg.get("uncalled_public_symbols") or [])
 
-        self._persist()
+        self.seed_ids: list[str] = []
+        for seed in seed_receipts or []:
+            if seed.tool_scope not in ("read_only", "read_write"):
+                raise ValueError("A seed worker cannot be an independent verifier")
+            if not seed.action_id or seed.action_id in self._all_ids() or seed.action_id in (ROOT_ID, "r1"):
+                raise ValueError("Missing or duplicate seed action ID")
+            self.actions[seed.action_id] = ActionNode(
+                id=seed.action_id, title="Initial single worker", instruction=goal_statement,
+                tool_scope=seed.tool_scope, thinking=seed.thinking,
+            )
+        if not seed_receipts:
+            self._persist()
         self._emit(
             "STORE_INIT",
             {
@@ -104,6 +118,14 @@ class GraphStore:
                 "call_edges": len(self.call_edges),
             },
         )
+
+        for seed in seed_receipts or []:
+            self.current_snapshot_id = seed.snapshot_id or self.current_snapshot_id
+            stored = self.add_receipt(seed)
+            self.seed_ids.append(stored["id"])
+            self._emit("ESCALATED", {"receipt": stored["id"], **seed.escalation})
+        if seed_receipts:
+            self._persist(snapshot_tag="turn_00")
 
     def _all_ids(self) -> set[str]:
         return (
@@ -253,17 +275,8 @@ class GraphStore:
         self.file_links.append(entry)
 
     def _compute_blast_radius(self) -> list[str]:
-        changed = {f for f, m in self.workspace_files.items() if m.get("status") in ("modified", "added")}
-        if not changed:
-            return []
-        impacted: set[str] = set()
-        for lnk in self.file_links:
-            src, dst, rel = lnk.get("from"), lnk.get("to"), lnk.get("relation")
-            if rel in ("imports", "includes", "depends_on", "derived_from", "references") and dst in changed and src not in changed:
-                impacted.add(str(src))
-            if rel in ("governs", "generates") and src in changed and dst not in changed:
-                impacted.add(str(dst))
-        return sorted(impacted)
+        changed = {f for f, m in self.workspace_files.items() if m["status"] in ("modified", "added", "deleted")}
+        return blast_radius(changed, self.file_links)
 
     def _workspace_graph_view(self, max_full_files: int = 150) -> dict[str, Any]:
         """Two-tier view: full table & edges <= 150 files; directory rollup + active/touched files & edges > 150."""
@@ -311,8 +324,8 @@ class GraphStore:
         # Roll up file_links & call_edges to active/touched files (plus semantic/conflict links) to avoid 800-edge bloat
         active = set(files_view.keys())
         links_view = [
-            l for l in self.file_links
-            if l.get("source") != "static_scan" or l.get("from") in active or l.get("to") in active
+            link for link in self.file_links
+            if link.get("source") != "static_scan" or link.get("from") in active or link.get("to") in active
         ]
         calls_view = [
             c for c in self.call_edges
@@ -461,6 +474,7 @@ class GraphStore:
                 for rid, r in self.receipts.items()
             ],
             "invariant_blocks": self.invariant_blocks,
+            "conflicts_downgraded_by_planner": self.conflicts_downgraded_by_planner,
             "steer_log": self.steer_log,
         }
 
@@ -611,6 +625,12 @@ class GraphStore:
                 "tool_calls": int(payload.get("tool_calls") or 0),
                 "snapshot_id": payload.get("snapshot_id"),
                 "workspace_mutated": mutated,
+                "inspected_files": list(payload.get("inspected_files") or []),
+                "modified_files": list(payload.get("modified_files") or []),
+                "added_files": list(payload.get("added_files") or []),
+                "deleted_files": list(payload.get("deleted_files") or []),
+                "escalation": dict(payload.get("escalation") or {}),
+                "trajectory": list(payload.get("trajectory") or []),
                 "diff_summary": diff_summary,
                 "artifact_manifest": str(payload.get("artifact_manifest") or ""),
                 "code_diff": str(payload.get("code_diff") or ""),
@@ -645,6 +665,10 @@ class GraphStore:
                     entry["status"] = "modified"
                     if rid not in entry["write_receipt_ids"]:
                         entry["write_receipt_ids"].append(rid)
+            for raw_f in rec["deleted_files"]:
+                entry = self._ensure_file_entry(raw_f, status="deleted")
+                entry["status"] = "deleted"
+                entry["write_receipt_ids"].append(rid)
             for raw_f in payload.get("added_files") or []:
                 nf = str(raw_f).strip().lstrip("./")
                 if nf:
@@ -828,10 +852,40 @@ class GraphStore:
                 if nf and self.workspace_files[nf]["status"] == "uninspected":
                     self.workspace_files[nf]["status"] = "out_of_scope"
 
+            requested_outcome = str(patch.get("outcome") or "run_frontier").strip().lower()
             for did in patch.get("downgrade_conflict_ids") or []:
                 xid = str(did)
-                if xid in self.conflicts and self.conflicts[xid].status == "open":
-                    self.conflicts[xid].kind = "advisory"
+                if xid not in self.conflicts:
+                    continue
+                conf = self.conflicts[xid]
+                if conf.status != "open" or conf.kind == "advisory":
+                    continue
+                if requested_outcome == "finish":
+                    reason = (
+                        f"Blocked downgrading conflict {xid} to advisory on the same turn as finish(): "
+                        "reclassify before verification or resolve with a complete current-revision blind_verify receipt."
+                    )
+                    errors.append(reason)
+                    self.invariant_blocks.append({"turn": self.turn, "reason": reason})
+                    continue
+                raised_by_current_bv = any(
+                    self.receipts.get(r, {}).get("tool_scope") == "blind_verify"
+                    and int(self.receipts.get(r, {}).get("write_revision") or 0) == self.latest_write_revision
+                    for r in conf.receipt_ids
+                )
+                if raised_by_current_bv:
+                    reason = (
+                        f"Blocked downgrading conflict {xid}: it was raised by a current-revision blind_verify "
+                        "receipt and must be resolved via fix + blind_verify (or human steer), not downgraded by the planner."
+                    )
+                    errors.append(reason)
+                    self.invariant_blocks.append({"turn": self.turn, "reason": reason})
+                    continue
+                prev_kind = conf.kind
+                conf.kind = "advisory"
+                self.conflicts_downgraded_by_planner.append(
+                    {"turn": self.turn, "id": xid, "prev_kind": prev_kind, "statement": conf.statement[:200]}
+                )
 
             for res_x in patch.get("resolve_conflicts") or []:
                 if not isinstance(res_x, dict):
@@ -1017,6 +1071,26 @@ class GraphStore:
                 "invariant_errors": errors,
                 "goal_status": self.goal_status,
             }
+
+    def record_rollback(self, snapshot_id: str, diff: Any) -> None:
+        """Update file status only after the snapshot manager successfully restores disk."""
+        with self.lock:
+            self.current_snapshot_id = snapshot_id
+            for name, entry in list(self.workspace_files.items()):
+                if entry["status"] not in ("added", "modified", "deleted"):
+                    continue
+                if name in diff.modified:
+                    entry["status"] = "modified"
+                elif name in diff.added:
+                    entry["status"] = "added"
+                elif name in diff.deleted:
+                    entry["status"] = "deleted"
+                elif entry["status"] == "added":
+                    del self.workspace_files[name]
+                else:
+                    entry["status"] = "inspected" if entry["read_receipt_ids"] else "uninspected"
+            self._persist()
+            self._emit("ROLLBACK_APPLIED", {"snapshot_id": snapshot_id})
 
     def get_frontier(self, *, max_parallel: int | None = None) -> dict[str, Any]:
         """Compute runnable Action DAG frontier (parallel read-safe OR exclusive read-write)."""

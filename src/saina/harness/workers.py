@@ -56,6 +56,25 @@ class LocalSnapshotManager:
         for p in exclude_paths or []:
             self._exclude_abs.add(Path(p).expanduser().resolve())
         self.manifests: dict[str, dict[str, str]] = {}
+        self._baseline_stats: dict[str, tuple[int, int, int]] = {}
+        self.workspace_graph: dict[str, Any] | None = None
+
+    @staticmethod
+    def _stamp(path: Path) -> tuple[int, int, int]:
+        info = path.stat()
+        return (info.st_ino, info.st_size, info.st_ctime_ns)
+
+    def changed_since_baseline(self) -> set[str]:
+        """Hash only files with changed metadata at tool boundaries."""
+        before = self.manifests["snap_001"]
+        current = dict(self._iter_files())
+        changed = set(before) ^ set(current)
+        for name in before.keys() & current.keys():
+            path = current[name]
+            if self._baseline_stats.get(name) != self._stamp(path):
+                if hashlib.sha256(path.read_bytes()).hexdigest() != before[name]:
+                    changed.add(name)
+        return changed
 
     def _is_excluded(self, path: Path) -> bool:
         resolved = path.resolve()
@@ -83,15 +102,19 @@ class LocalSnapshotManager:
     def snapshot_path(self, snap_id: str) -> Path:
         return self.snapshots_dir / f"{snap_id}.tar.gz"
 
-    def snapshot(self, snap_id: str) -> dict[str, str]:
+    def snapshot(self, snap_id: str, *, strict: bool = False) -> dict[str, str]:
         """Capture a tar.gz snapshot and return `{rel_path: sha256}` manifest."""
         manifest: dict[str, str] = {}
         tpath = self.snapshot_path(snap_id)
-        with tarfile.open(tpath, "w:gz") as tf:
+        with tarfile.open(tpath, "w:gz", compresslevel=1) as tf:
             for rel, full in self._iter_files():
                 try:
                     data = full.read_bytes()
+                    if snap_id == "snap_001":
+                        self._baseline_stats[rel] = self._stamp(full)
                 except OSError:
+                    if strict:
+                        raise
                     continue
                 manifest[rel] = hashlib.sha256(data).hexdigest()
                 tf.add(full, arcname=rel, recursive=False)
@@ -130,7 +153,7 @@ class LocalSnapshotManager:
                 if extracted is not None:
                     dest.write_bytes(extracted.read())
 
-    def code_diff(self, base_snap_id: str, changed_files: list[str], *, max_file_bytes: int = 500_000) -> str:
+    def code_diff(self, base_snap_id: str, changed_files: list[str], *, max_file_bytes: int | None = 500_000) -> str:
         """Compute FULL unified diff of ALL modified/added text files without silent truncation."""
         if not changed_files:
             return ""
@@ -142,18 +165,22 @@ class LocalSnapshotManager:
             members = {m.name: m for m in tf.getmembers()}
             for rel in changed_files:
                 p = self.workspace / rel
-                if not p.is_file() or p.stat().st_size > max_file_bytes:
+                deleted = not p.exists() and rel in members
+                if not deleted and (not p.is_file() or (max_file_bytes is not None and p.stat().st_size > max_file_bytes)):
                     continue
                 try:
-                    new_lines = p.read_text(encoding="utf-8").splitlines()
+                    new_text = "" if deleted else p.read_bytes().decode("utf-8")
+                    new_lines = new_text.splitlines()
                 except Exception:
                     continue
+                old_text = ""
                 old_lines: list[str] = []
                 if rel in members:
                     ef = tf.extractfile(members[rel])
                     if ef is not None:
                         try:
-                            old_lines = ef.read().decode("utf-8").splitlines()
+                            old_text = ef.read().decode("utf-8")
+                            old_lines = old_text.splitlines()
                         except Exception:
                             pass
                 diff_lines = list(
@@ -161,13 +188,15 @@ class LocalSnapshotManager:
                         old_lines,
                         new_lines,
                         fromfile=f"a/{rel}",
-                        tofile=f"b/{rel}",
+                        tofile="/dev/null" if deleted else f"b/{rel}",
                         n=3,
                         lineterm="",
                     )
                 )
                 if diff_lines:
                     out.append("\n".join(diff_lines))
+                elif old_text != new_text:
+                    out.append(f"{rel}: line endings changed")
         return "\n\n".join(out)
 
 

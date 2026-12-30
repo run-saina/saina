@@ -18,6 +18,7 @@ from typing import Any
 
 from .packets import compile_worker_packet
 from .planner import run_planner_turn
+from .routing import RoutingPolicy, SingleWorkerMonitor
 from .scanner import format_workspace_tree, scan_workspace
 from .store import GraphStore
 from .types import ModelAdapter, Receipt, RunResult, WorkerAdapter
@@ -72,15 +73,23 @@ class Loop:
         packets_dir.mkdir(parents=True, exist_ok=True)
 
         known_baseline_files = sorted(self.store.workspace_files.keys())
-        await _maybe_await(self.snapshots.snapshot("snap_001"))
-        active_snap = "snap_001"
-        snap_seq = 1
+        seeds = [self.store.receipts[rid] for rid in self.store.seed_ids]
+        if seeds:
+            if not {"snap_001", "snap_002"} <= self.snapshots.manifests.keys():
+                raise ValueError("Seeded runs require their original pre- and post-worker snapshots")
+            active_snap, snap_seq = "snap_002", 2
+        else:
+            await _maybe_await(self.snapshots.snapshot("snap_001"))
+            active_snap, snap_seq = "snap_001", 1
 
         planner_calls: list[dict[str, Any]] = []
-        worker_logs: list[dict[str, Any]] = []
+        def worker_metrics(record: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in record.items() if k not in ("summary", "tool_receipts", "code_diff", "trajectory")}
+
+        worker_logs = [worker_metrics(seed) for seed in seeds]
         frontier_batches: list[dict[str, Any]] = []
         known_workers: set[str] = set()
-        worker_seq = 0
+        worker_seq = len(seeds)
         rollbacks = 0
         prev_inv_errors: list[str] | None = None
         consecutive_errors = 0
@@ -135,6 +144,9 @@ class Loop:
                 if target_snap in self.snapshots.manifests:
                     await _maybe_await(self.snapshots.rollback(target_snap))
                     active_snap = target_snap
+                    self.store.record_rollback(target_snap, self.snapshots.diff("snap_001", target_snap))
+                else:
+                    raise ValueError(f"Unknown rollback snapshot: {target_snap}")
 
             # 2. Fetch runnable Action DAG frontier
             frontier = self.store.get_frontier(max_parallel=self.max_parallel)
@@ -232,7 +244,7 @@ class Loop:
             elif not all_read_safe:
                 active_snap = post_snap
                 code_diff = await _maybe_await(
-                    self.snapshots.code_diff("snap_001", base_diff.modified + base_diff.added)
+                    self.snapshots.code_diff("snap_001", base_diff.modified + base_diff.added + base_diff.deleted)
                 )
 
             for rec in receipts:
@@ -242,12 +254,11 @@ class Loop:
                 if is_writer:
                     rec.modified_files = list(base_diff.modified)
                     rec.added_files = list(base_diff.added)
+                    rec.deleted_files = list(base_diff.deleted)
                     rec.diff_summary = base_diff.summary()
                     rec.code_diff = code_diff
                 stored = self.store.add_receipt(rec)
-                worker_logs.append(
-                    {k: v for k, v in stored.items() if k not in ("summary", "tool_receipts", "code_diff")}
-                )
+                worker_logs.append(worker_metrics(stored))
 
         # Finalize telemetry & Mechanism Fidelity Report
         fg = self.store.to_dict()
@@ -284,6 +295,7 @@ class Loop:
             "hypothesis_depends_on_edges": sum(len(h.get("depends_on") or []) for h in hyps),
             "conflicts_total": len(confs),
             "conflicts_resolved": sum(1 for x in confs if x.get("status") == "resolved"),
+            "conflicts_downgraded_by_planner": len(fg.get("conflicts_downgraded_by_planner") or []),
             "total_non_root_nodes": int(conn.get("total_non_root_nodes", 0)),
             "connected_nodes": int(conn.get("connected_nodes", 0)),
             "orphan_nodes": int(conn.get("orphan_nodes", 0)),
@@ -327,6 +339,7 @@ class Loop:
             connectivity={k: int(v) for k, v in conn.items()},
             mechanism_fidelity=fidelity,
             telemetry=telemetry,
+            final_summary=self.store.final_summary,
         )
 
 
@@ -340,6 +353,7 @@ class Harness:
         worker: WorkerAdapter,
         workspace: Path | str = ".",
         state_dir: Path | str | None = None,
+        routing_policy: RoutingPolicy | None = None,
         reasoning_effort: str = "high",
         max_turns: int | None = None,
         max_parallel: int | None = None,
@@ -348,6 +362,8 @@ class Harness:
         self.model = model
         self.worker = worker
         self.workspace = Path(workspace).expanduser().resolve()
+        self.routing_policy = routing_policy or RoutingPolicy()
+        self.store: GraphStore | None = None
         self.state_dir = Path(state_dir).expanduser().resolve() if state_dir else None
         self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
@@ -357,31 +373,126 @@ class Harness:
     def _resolve_state_dir(self) -> Path:
         if self.state_dir is not None:
             return self.state_dir
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         return self.workspace / ".saina-runs" / f"run-{stamp}"
 
-    async def run(self, goal: str) -> RunResult:
-        state_dir = self._resolve_state_dir()
+    def _scan(self, state_dir: Path) -> dict[str, Any]:
         state_dir.mkdir(parents=True, exist_ok=True)
-        ws_graph = scan_workspace(self.workspace)
-        ws_tree = format_workspace_tree(ws_graph)
-        (state_dir / "workspace_graph_t0.json").write_text(json.dumps(ws_graph, indent=2) + "\n", encoding="utf-8")
+        graph = scan_workspace(self.workspace, exclude=state_dir)
+        (state_dir / "workspace_graph_t0.json").write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+        return graph
 
-        store = GraphStore(
-            state_dir,
-            goal,
-            workspace_tree=ws_tree,
-            workspace_graph=ws_graph,
+    def prepare_baseline(self) -> LocalSnapshotManager:
+        """Capture the workspace graph and rollback point before an external or managed single worker."""
+        state = self._resolve_state_dir()
+        snapshots = LocalSnapshotManager(self.workspace, state / "snapshots", exclude_paths=[state])
+        if snapshots.snapshot_path("snap_001").exists() or (state / "state.json").exists():
+            raise FileExistsError("Single workers require a fresh run directory")
+        snapshots.workspace_graph = self._scan(state)
+        snapshots.snapshot("snap_001", strict=True)
+        return snapshots
+
+    async def dispatch(self, goal: str, context: dict[str, Any]) -> RunResult | Receipt | None:
+        """Opt-in routing. The caller owns the chat response when the policy selects chat."""
+        route = self.routing_policy.route(goal, context)
+        if route == "chat":
+            self.store = None
+            return None
+        if route == "harness":
+            return await self.run(goal)
+        if route != "single_worker":
+            raise ValueError(f"Unknown route: {route}")
+        return await self.run_single(goal, read_only=context.get("read_only") is not False)
+
+    async def run_single(self, goal: str, *, read_only: bool = True) -> Receipt | RunResult:
+        """Execute a bounded task, promoting to the full loop on an objective trigger."""
+        self.store = None
+        baseline = self.prepare_baseline()
+        state = baseline.snapshots_dir.parent
+        graph = baseline.workspace_graph
+        assert graph is not None
+        scope = "read_only" if read_only else "read_write"
+        monitor = SingleWorkerMonitor(self.routing_policy, baseline, graph, not read_only)
+        packet = monitor.packet(goal, getattr(self.worker, "escalation_command", None))
+        path = state / "packets" / "single_worker.md"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(packet, encoding="utf-8")
+        action = dict(id="initial", tool_scope=scope, title="Inspect workspace" if read_only else "Edit workspace",
+                      instruction=goal, thinking=(self.thinking_by_scope or {}).get(scope, "low" if read_only else "high"))
+        kwargs = dict(action=action, worker_id="worker_01_initial", packet=packet, packet_path=path,
+                      workspace=self.workspace, use_continue=False, known_baseline_files=sorted(graph["files"]))
+        try:
+            live = getattr(self.worker, "execute_single", None)
+            receipt: Receipt = await live(monitor=monitor, **kwargs) if live else await self.worker.execute(**kwargs)
+        except BaseException:
+            if read_only and baseline.changed_since_baseline():
+                baseline.rollback("snap_001")
+            raise
+        receipt.action_id, receipt.worker_id, receipt.tool_scope = "initial", "worker_01_initial", scope
+        changed = baseline.changed_since_baseline()
+        if read_only and changed:
+            baseline.rollback("snap_001")
+            raise PermissionError("The read-only single worker changed files. Restored snap_001.")
+        monitor.finish(receipt, changed)
+        if receipt.escalation:
+            return await self.escalate_from_receipt(goal, receipt, baseline)
+        if changed:
+            baseline.snapshot("snap_002", strict=True)
+            self._attach_diff(receipt, baseline)
+        else:
+            receipt.snapshot_id = "snap_001"
+        receipt.status = "completed" if receipt.complete else "incomplete"
+        (state / "single.json").write_text(json.dumps(receipt.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return receipt
+
+    @staticmethod
+    def _attach_diff(receipt: Receipt, snapshots: LocalSnapshotManager) -> None:
+        diff = snapshots.diff("snap_001", "snap_002")
+        if diff.mutated and receipt.tool_scope != "read_write":
+            raise ValueError("A read-only handoff cannot carry edits")
+        receipt.snapshot_id = "snap_002"
+        receipt.workspace_mutated = diff.mutated
+        receipt.modified_files, receipt.added_files, receipt.deleted_files = diff.modified, diff.added, diff.deleted
+        receipt.diff_summary = diff.summary()
+        receipt.code_diff = snapshots.code_diff("snap_001", diff.modified + diff.added + diff.deleted, max_file_bytes=None)
+
+    async def escalate_from_receipt(
+        self, goal: str, seed_receipt: Receipt, baseline_snap: LocalSnapshotManager
+    ) -> RunResult:
+        """Resume at the edited workspace, retaining the original baseline and all seed evidence."""
+        state = baseline_snap.snapshots_dir.parent
+        if baseline_snap.workspace != self.workspace or (self.state_dir and state != self.state_dir):
+            raise ValueError("Baseline belongs to a different workspace or run")
+        if (state / "state.json").exists() or baseline_snap.snapshot_path("snap_002").exists():
+            raise FileExistsError("This handoff has already been consumed")
+        if (baseline_snap.workspace_graph is None or "snap_001" not in baseline_snap.manifests
+                or not baseline_snap.snapshot_path("snap_001").is_file()):
+            raise ValueError("Use prepare_baseline() before executing the single worker")
+        if seed_receipt.tool_scope not in ("read_only", "read_write"):
+            raise ValueError("A seed receipt cannot serve as independent verification")
+        if not seed_receipt.escalation:
+            seed_receipt.escalation = {"trigger": "external", "reason": "Escalation requested by the caller."}
+        baseline_snap.snapshot("snap_002", strict=True)
+        self._attach_diff(seed_receipt, baseline_snap)
+        return await self._run_graph(goal, state, baseline_snap.workspace_graph, baseline_snap, seed_receipt)
+
+    async def run(self, goal: str) -> RunResult:
+        """Explicit graph execution always starts the full harness."""
+        state = self._resolve_state_dir()
+        return await self._run_graph(goal, state, self._scan(state))
+
+    async def _run_graph(
+        self, goal: str, state_dir: Path, ws_graph: dict[str, Any],
+        snapshots: LocalSnapshotManager | None = None, seed: Receipt | None = None,
+    ) -> RunResult:
+        self.store = GraphStore(
+            state_dir, goal, workspace_tree=format_workspace_tree(ws_graph), workspace_graph=ws_graph,
+            seed_receipts=[seed] if seed else None,
         )
         loop = Loop(
-            store=store,
-            model=self.model,
-            worker=self.worker,
-            workspace=self.workspace,
-            reasoning_effort=self.reasoning_effort,
-            max_turns=self.max_turns,
-            max_parallel=self.max_parallel,
-            thinking_by_scope=self.thinking_by_scope,
+            store=self.store, model=self.model, worker=self.worker, workspace=self.workspace, snapshots=snapshots,
+            reasoning_effort=self.reasoning_effort, max_turns=self.max_turns,
+            max_parallel=self.max_parallel, thinking_by_scope=self.thinking_by_scope,
         )
         return await loop.run()
 

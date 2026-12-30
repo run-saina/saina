@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", required=True, help="Planner model ID (OpenAI-compatible / OpenRouter)")
     p_run.add_argument("--base-url", default="https://openrouter.ai/api/v1", help="OpenAI-compatible API base URL")
     p_run.add_argument("--worker-model", default=None, help="Worker model (provider/model for PiWorker)")
-    p_run.add_argument("--effort", default="low", choices=["off", "low", "medium", "high"], help="Planner reasoning effort")
+    p_run.add_argument("--effort", default="high", choices=["off", "low", "medium", "high"], help="Planner reasoning effort (default: high)")
     p_run.add_argument("--max-turns", type=int, default=None, help="Optional maximum planner turns (default: uncapped)")
 
     args = parser.parse_args(argv)

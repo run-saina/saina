@@ -120,6 +120,10 @@ class Receipt:
     status: str = "pending"
     write_revision: int = 0
 
+    deleted_files: list[str] = field(default_factory=list)
+    escalation: dict[str, Any] = field(default_factory=dict)
+    trajectory: list[dict[str, Any]] = field(default_factory=list)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -155,6 +159,7 @@ class RunResult:
     connectivity: dict[str, int]
     mechanism_fidelity: dict[str, Any]
     telemetry: dict[str, Any]
+    final_summary: str = ""
 
 
 @runtime_checkable
