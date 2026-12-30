@@ -231,6 +231,8 @@ def parse_pi_session_jsonl(session_dir: Path, prev_line_counts: dict[str, int]) 
     tool_calls = 0
     assistant_turns = 0
     last_asst_had_tools = False
+    last_stop_reason = ""
+    last_error_message = ""
     cost_usd = 0.0
     in_tok = 0
     cache_tok = 0
@@ -269,6 +271,8 @@ def parse_pi_session_jsonl(session_dir: Path, prev_line_counts: dict[str, int]) 
             content = msg.get("content") or []
             if role == "assistant" and isinstance(content, list):
                 assistant_turns += 1
+                last_stop_reason = str(msg.get("stopReason") or "")
+                last_error_message = str(msg.get("errorMessage") or "")
                 this_had_tools = False
                 turn_texts = []
                 for blk in content:
@@ -312,6 +316,8 @@ def parse_pi_session_jsonl(session_dir: Path, prev_line_counts: dict[str, int]) 
         "tool_calls": tool_calls,
         "assistant_turns": assistant_turns,
         "last_asst_had_tools": last_asst_had_tools,
+        "last_stop_reason": last_stop_reason,
+        "last_error_message": last_error_message,
         "cost_usd": round(cost_usd, 6),
         "input_tokens": in_tok,
         "cache_tokens": cache_tok,
@@ -399,6 +405,12 @@ class PiWorker:
             out_b, _err_b = await proc.communicate(input=prompt_bytes)
             return int(proc.returncode or 0), out_b, time.perf_counter() - t0
 
+        def _is_retryable_api_err(parsed_obj: dict[str, Any]) -> bool:
+            if str(parsed_obj.get("last_stop_reason") or "").lower() != "error":
+                return False
+            emsg = str(parsed_obj.get("last_error_message") or "").lower()
+            return any(tok in emsg for tok in ("429", "402", "in_flight_budget", "500", "502", "503", "504", "overloaded", "timeout", "rate"))
+
         rc_int, stdout_b, dur_s = await _invoke_pi(
             packet.encode("utf-8"),
             resume=bool(use_continue and self.has_session(worker_id)),
@@ -406,9 +418,44 @@ class PiWorker:
         parsed = parse_pi_session_jsonl(session_dir, self._line_counts.get(worker_id, {}))
         self._line_counts[worker_id] = parsed["new_line_counts"]
 
+        # Automatic backoff retry on transient Pi API errors (429 / transient 402 / 5xx)
+        for retry_delay in (15.0, 35.0, 75.0):
+            if not _is_retryable_api_err(parsed):
+                break
+            await asyncio.sleep(retry_delay)
+            has_prior_work = int(parsed.get("tool_calls") or 0) > 0
+            retry_prompt = (
+                "Previous API call hit a transient rate/budget error. Continue cleanly from where you left off."
+                if has_prior_work
+                else packet
+            )
+            r_rc, r_out, r_dur = await _invoke_pi(retry_prompt.encode("utf-8"), resume=has_prior_work)
+            rc_int = r_rc
+            if r_out:
+                stdout_b = r_out
+            dur_s += r_dur
+            r_parsed = parse_pi_session_jsonl(session_dir, self._line_counts.get(worker_id, {}))
+            self._line_counts[worker_id] = r_parsed["new_line_counts"]
+            if str(r_parsed.get("final_text") or "") != "(no assistant summary)":
+                parsed["final_text"] = r_parsed["final_text"]
+            parsed["last_asst_had_tools"] = r_parsed["last_asst_had_tools"]
+            parsed["last_stop_reason"] = r_parsed["last_stop_reason"]
+            parsed["last_error_message"] = r_parsed["last_error_message"]
+            parsed["cost_usd"] = round(float(parsed["cost_usd"]) + float(r_parsed["cost_usd"]), 6)
+            parsed["input_tokens"] = int(parsed["input_tokens"]) + int(r_parsed["input_tokens"])
+            parsed["cache_tokens"] = int(parsed["cache_tokens"]) + int(r_parsed["cache_tokens"])
+            parsed["output_tokens"] = int(parsed["output_tokens"]) + int(r_parsed["output_tokens"])
+            parsed["tool_calls"] = int(parsed["tool_calls"]) + int(r_parsed["tool_calls"])
+            if r_parsed.get("tool_receipts") and not str(r_parsed["tool_receipts"]).startswith("(no tool"):
+                if str(parsed.get("tool_receipts") or "").startswith("(no tool"):
+                    parsed["tool_receipts"] = str(r_parsed["tool_receipts"])
+                else:
+                    parsed["tool_receipts"] = str(parsed["tool_receipts"]) + "\n\n" + str(r_parsed["tool_receipts"])
+
         # Automatic 1-shot recovery when a worker ran tools cleanly (rc=0) but ended without emitting text
         if (
             rc_int == 0
+            and str(parsed.get("last_stop_reason") or "").lower() != "error"
             and not bool(parsed.get("last_asst_had_tools"))
             and int(parsed.get("tool_calls") or 0) > 0
             and str(parsed.get("final_text") or "") == "(no assistant summary)"
@@ -425,7 +472,9 @@ class PiWorker:
             if n_rc == 0 and str(n_parsed.get("final_text") or "") != "(no assistant summary)":
                 parsed["final_text"] = n_parsed["final_text"]
                 parsed["last_asst_had_tools"] = n_parsed["last_asst_had_tools"]
-            elif n_out and not stdout_b:
+            parsed["last_stop_reason"] = n_parsed["last_stop_reason"]
+            parsed["last_error_message"] = n_parsed["last_error_message"]
+            if n_out and not stdout_b:
                 stdout_b = n_out
             parsed["cost_usd"] = round(float(parsed["cost_usd"]) + float(n_parsed["cost_usd"]), 6)
             parsed["input_tokens"] = int(parsed["input_tokens"]) + int(n_parsed["input_tokens"])
@@ -438,20 +487,26 @@ class PiWorker:
         elapsed_s = round(dur_s, 2)
         raw_final_text = str(parsed["final_text"])
         has_assistant_summary = raw_final_text != "(no assistant summary)"
+        api_failed = str(parsed.get("last_stop_reason") or "").lower() == "error"
 
         if rc_int == 124:
             complete, stop_reason, timed_out = False, "timed_out", True
         elif rc_int != 0:
             complete, stop_reason, timed_out = False, f"exit_{rc_int}", False
+        elif api_failed:
+            complete, stop_reason, timed_out = False, "api_error", False
         elif bool(parsed.get("last_asst_had_tools")):
             complete, stop_reason, timed_out = False, "stopped_mid_tool", False
-        elif int(parsed.get("tool_calls") or 0) > 0 and not has_assistant_summary:
+        elif not has_assistant_summary:
             complete, stop_reason, timed_out = False, "empty_summary", False
         else:
             complete, stop_reason, timed_out = True, "completed", False
 
         final_text = raw_final_text
-        if not has_assistant_summary and rc_int != 0 and stdout_b:
+        if api_failed and not has_assistant_summary:
+            err_detail = str(parsed.get("last_error_message") or "unknown provider error")[:500]
+            final_text = f"(worker API error: {err_detail})"
+        elif not has_assistant_summary and rc_int != 0 and stdout_b:
             final_text = stdout_b.decode("utf-8", "replace").strip()[-4000:] or final_text
 
         in_tok = int(parsed["input_tokens"])
